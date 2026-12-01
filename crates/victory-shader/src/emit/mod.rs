@@ -1079,6 +1079,20 @@ fn emit_forms(
     if again.is_ok() { again } else { original }
 }
 
+fn is_particle_light_atlas(bytes: &[u8]) -> bool {
+    [b"ptfx_CS_lightAtlas_Sprite".as_slice(), b"ptfx_CS_lightAtlas_Trail".as_slice()]
+        .into_iter()
+        .any(|name| bytes.windows(name.len()).any(|value| value == name))
+}
+
+#[test]
+fn particle_light_atlas_selection_is_scoped() {
+    assert!(is_particle_light_atlas(b"prefix:ptfx_CS_lightAtlas_Sprite_suffix"));
+    assert!(is_particle_light_atlas(b"prefix:ptfx_CS_lightAtlas_Trail_suffix"));
+    assert!(!is_particle_light_atlas(b"ptfx_CS_lightAtlas_Debug"));
+    assert!(!is_particle_light_atlas(b"ptfx_CS_particleUpdate"));
+}
+
 /// [`emit`] in every form but the paired fallback, with the wave size the result requires of
 /// the host; when `VICTORY_WAVE_PAIRS=1` and `VICTORY_WAVE_PAIRS_FIRST=1`, tries the paired
 /// form before an approximate form.
@@ -1092,6 +1106,22 @@ fn emit_once(
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
+    // Adapted from nyxctura's VIctory-NVIDIA #3896. The two particle atlas
+    // kernels reduce the union of candidate lights, then filter it per lane.
+    // Each host wave can take its own union. Keep the normal lowering as a fallback.
+    if native.stage == HwStage::Cs
+        && native.wave64
+        && lower::host_max_wave() == 32
+        && std::env::var_os("VICTORY_WAVE_LOCAL").is_none_or(|v| v != "0")
+        && std::env::var_os("VICTORY_LIGHT_ATLAS_LOCAL").is_some_and(|v| v == "1")
+        && is_particle_light_atlas(c.as_bytes())
+    {
+        let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
+        if matches!(&local, Ok((_, wave)) if *wave != Some(64)) {
+            return local;
+        }
+        lower::take_needs();
+    }
     let original = emit_program(c, native, p, st, io, res);
     // A console wave64 compute program on a host of 32-lane waves that
     // still needs 64 lanes, or whose cross-lane code sits where not every

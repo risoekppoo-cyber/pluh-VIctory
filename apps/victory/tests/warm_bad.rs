@@ -26,7 +26,7 @@ impl Drop for TempDir {
 }
 
 fn run_warm(root: &Path, cache: &Path, extra_env: &[(&str, &str)], args: &[&str]) -> String {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_whiplash-nvidia"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_victory-pluh-runtime"));
     command
         .current_dir(root)
         .env_remove("VICTORY_CONFIG")
@@ -61,7 +61,7 @@ fn parse_fingerprint(stdout: &str) -> String {
 
 #[test]
 fn warm_bad_fingerprint_override_again_and_help() {
-    let help = Command::new(env!("CARGO_BIN_EXE_whiplash-nvidia"))
+    let help = Command::new(env!("CARGO_BIN_EXE_victory-pluh-runtime"))
         .args(["warm", "--help"])
         .output()
         .unwrap();

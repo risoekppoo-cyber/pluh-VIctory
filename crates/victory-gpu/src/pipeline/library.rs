@@ -50,7 +50,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{LazyLock, Mutex, MutexGuard, OnceLock, RwLock};
+use std::sync::{LazyLock, Mutex, MutexGuard, OnceLock, RwLock, TryLockError};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{HSTRING, Interface, PCWSTR};
@@ -475,6 +475,22 @@ struct Library {
     added: AtomicU64,
 }
 
+// Pipelines made while a snapshot holds the write lock. The next save
+// stores them before serializing. LIVE already holds these same objects.
+static DEFERRED: LazyLock<Mutex<HashMap<String, (HSTRING, ID3D12PipelineState)>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn defer_pipeline_store() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_DEFER_STORE").is_some_and(|v| v == "1"))
+        && !serialize_calls()
+}
+
+fn new_pipelines(library: &Library) -> bool {
+    library.added.load(Ordering::Relaxed) != 0
+        || defer_pipeline_store() && !DEFERRED.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+}
+
 // SAFETY: D3D12 objects are free-threaded, and the library synchronises
 // its own calls (see the module's notes); what it does not, two loads of
 // one name, is serialised by `same_name`.
@@ -503,12 +519,15 @@ fn same_name(name: &str) -> MutexGuard<'static, ()> {
     LOADING[at % LOADING.len()].lock().unwrap_or_else(|e| e.into_inner())
 }
 
+fn serialize_calls() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_LOCK").is_some_and(|v| v == "1"))
+}
+
 /// With `VICTORY_LIBRARY_LOCK=1`: held by every library call, as before.
 fn one_call() -> Option<MutexGuard<'static, ()>> {
-    static ON: OnceLock<bool> = OnceLock::new();
     static CALLING: Mutex<()> = Mutex::new(());
-    ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_LOCK").is_some_and(|v| v == "1"))
-        .then(|| CALLING.lock().unwrap_or_else(|e| e.into_inner()))
+    serialize_calls().then(|| CALLING.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 const LIBRARY_FILE: &str = "host-pipelines.bin";
@@ -710,6 +729,14 @@ pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> Stri
     h.finalize().to_hex()[..32].to_owned()
 }
 
+fn store_pipeline(library: &Library, inner: &Inner, name: &str, wide: &HSTRING, pso: &ID3D12PipelineState) {
+    let _call = call("store", name);
+    // SAFETY: a live pipeline. A duplicate name is refused by D3D12.
+    if unsafe { inner.library.StorePipeline(PCWSTR(wide.as_ptr()), pso) }.is_ok() {
+        library.added.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// The pipeline named `name`: loaded from the library by `load` if it is
 /// there with the same description, else made by `create` and stored.
 pub(crate) fn pipeline(
@@ -768,15 +795,24 @@ pub(crate) fn pipeline(
             began.elapsed().as_secs_f64() * 1e3
         )
     });
-    {
+    if defer_pipeline_store() {
+        // Based on Vilocity's deferred PSO saves. Interrupted compiles can
+        // return the usable pipeline immediately while the snapshot finishes.
+        let inner = match library.inner.try_read() {
+            Ok(inner) => inner,
+            Err(TryLockError::Poisoned(inner)) => inner.into_inner(),
+            Err(TryLockError::WouldBlock) => {
+                live(name, wide.clone(), &pso);
+                DEFERRED.lock().unwrap_or_else(|e| e.into_inner())
+                    .entry(name.to_owned()).or_insert_with(|| (wide, pso.clone()));
+                return Ok(pso);
+            }
+        };
+        store_pipeline(library, &inner, name, &wide, &pso);
+    } else {
         let _all = one_call();
         let inner = library.inner.read().unwrap_or_else(|e| e.into_inner());
-        let _call = call("store", name);
-        // SAFETY: a live pipeline; a name already stored (a description that
-        // differs) is refused, which leaves the library as it was.
-        if unsafe { inner.library.StorePipeline(PCWSTR(wide.as_ptr()), &pso) }.is_ok() {
-            library.added.fetch_add(1, Ordering::Relaxed);
-        }
+        store_pipeline(library, &inner, name, &wide, &pso);
     }
     live(name, wide, &pso);
     Ok(pso)
@@ -838,7 +874,7 @@ fn save_inner(force_now: bool, sync_only: bool) {
     static BUSY: AtomicBool = AtomicBool::new(false);
     let (Some(dir), Some(library)) = (DIR.get(), library()) else { return };
     let background = async_save() && !sync_only;
-    if !USED_CHANGED.load(Ordering::Relaxed) && library.added.load(Ordering::Relaxed) == 0 {
+    if !USED_CHANGED.load(Ordering::Relaxed) && !new_pipelines(library) {
         return;
     }
     if background && BUSY.load(Ordering::Acquire) {
@@ -898,6 +934,12 @@ fn save_files(dir: &std::path::Path, library: &Library) {
         // Exclusive lock during compaction and serialise: no store or load
         // runs while the library is compacted or its size is queried and written.
         let mut inner = library.inner.write().unwrap_or_else(|e| e.into_inner());
+        if defer_pipeline_store() {
+            let deferred = std::mem::take(&mut *DEFERRED.lock().unwrap_or_else(|e| e.into_inner()));
+            for (name, (wide, pso)) in deferred {
+                store_pipeline(library, &inner, &name, &wide, &pso);
+            }
+        }
         let added = library.added.load(Ordering::Relaxed);
         if !USED_CHANGED.swap(false, Ordering::Relaxed) && added == 0 {
             return;

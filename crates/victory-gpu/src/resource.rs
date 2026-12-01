@@ -2070,6 +2070,30 @@ pub(crate) fn title_fills(this: This) -> bool {
     !this.is_null() && fills(&resource(this).desc)
 }
 
+/// Foxhound 86ed7372, after seabed-dev: materialize small UAV-only
+/// textures that shaders may access entirely through heap indices.
+#[cfg(windows)]
+pub(crate) fn small_unordered_view(this: This) -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if this.is_null() || !*ENABLED.get_or_init(|| crate::switch::on("VICTORY_PLUH_TERRAIN_VIEWS")) {
+        return false;
+    }
+    let desc = &resource(this).desc;
+    if desc.dimension == BUFFER || desc.flags & 7 != 4 {
+        return false;
+    }
+    let Some((bytes, block)) = element(desc.format) else {
+        return false;
+    };
+    let first = desc.width.div_ceil(block)
+        .saturating_mul(u64::from(desc.height).div_ceil(block))
+        .saturating_mul(bytes)
+        .saturating_mul(u64::from(desc.depth_or_array_size.max(1)))
+        .saturating_mul(u64::from(desc.sample_count.max(1)));
+    let all = if desc.mip_levels == 1 { first } else { first.saturating_add(first / 3) };
+    all <= 1 << 20
+}
+
 /// Whether `this` is a texture whose host copy is not made yet (and may
 /// still be): a descriptor slot written with a view of it waits
 /// (`crate::descriptor::make_waiting`).
@@ -4404,10 +4428,21 @@ pub(crate) fn title_texture(this: This) -> Option<(victory_formats::texture::Lay
         return None;
     }
     let t = texture_layout(&r.desc)?;
-    let [plane] = &t.planes[..] else {
-        return None;
-    };
-    Some((plane.layout.clone(), r.data() as usize, t.size as usize))
+    let [mut plane]: [_; 1] = t.planes.try_into().ok()?;
+    let at = r.data() as usize;
+    // Foxhound #71, adapted from DoubleGhosty/cool_fox. Other formats retain their layout.
+    static WATER_LAYOUT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if r.desc.format == 41 && at.is_multiple_of(65536)
+        && *WATER_LAYOUT.get_or_init(|| std::env::var_os("VICTORY_PLUH_WATER_LAYOUT").is_some_and(|v| v == "1"))
+    {
+        use victory_formats::texture::RenderPipeConfig;
+        let config = match crate::console::current() {
+            crate::console::Console::SeriesS => RenderPipeConfig::Pipes8Packers4,
+            crate::console::Console::SeriesX => RenderPipeConfig::Pipes32Packers8,
+        };
+        plane.layout.configure_render_xor(config);
+    }
+    Some((plane.layout, at, t.size as usize))
 }
 
 /// The bytes of title memory a texture with the resource description

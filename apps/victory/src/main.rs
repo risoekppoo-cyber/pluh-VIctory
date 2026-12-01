@@ -180,7 +180,7 @@ pub static D3D12SDKPath: SdkPath = SdkPath(c".\\D3D12\\".as_ptr());
 
 #[derive(Parser)]
 #[command(
-    name = "whiplash-nvidia",
+    name = "victory-pluh-runtime",
     version,
     about = "Whiplash NVIDIA — run an Xbox Series title natively on Windows"
 )]

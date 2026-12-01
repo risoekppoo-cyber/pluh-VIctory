@@ -1096,10 +1096,24 @@ void main() {
     /// compare before it, also a change back.
     #[test]
     fn warp_card_compare_stores_the_hash_it_made_when_told() {
+        check_card_compare(false);
+    }
+
+    #[test]
+    fn warp_batched_card_compare_preserves_hashes_and_result_offsets() {
+        check_card_compare(true);
+    }
+
+    fn check_card_compare(batched: bool) {
         let Some(mut warp) = WarpHarness::new() else {
             return;
         };
-        let compare = compile_cs(&warp.device, crate::host::CARD_COMPARE).expect("the card compare must compile on WARP");
+        let source = if batched {
+            format!("#define PLUH_BATCH 1\n{}", crate::host::CARD_COMPARE)
+        } else {
+            crate::host::CARD_COMPARE.to_owned()
+        };
+        let compare = compile_cs(&warp.device, &source).expect("the card compare must compile on WARP");
         const PIECE: usize = 64 << 10;
         const PIECES: u32 = 3;
         let size = PIECE * PIECES as usize;
@@ -1120,8 +1134,15 @@ void main() {
                 }
                 warp.list.SetComputeRootSignature(&compare.root);
                 warp.list.SetPipelineState(&compare.pso);
-                let constants = [0u32, 0, size as u32, PIECES, 0, mode];
-                warp.list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+                if batched {
+                    let mut batch = crate::host::compare_batch::Batch::new(size as u32, 0, mode);
+                    assert!(batch.push(2, 1, 2));
+                    assert!(batch.push(0, 2, 0));
+                    warp.list.SetComputeRoot32BitConstants(0, batch.words.len() as u32, batch.words.as_ptr().cast(), 0);
+                } else {
+                    let constants = [0u32, 0, size as u32, PIECES, 0, mode];
+                    warp.list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+                }
                 warp.list.SetComputeRootShaderResourceView(1, now_gpu);
                 warp.list.SetComputeRootUnorderedAccessView(2, hashes_gpu);
                 warp.list.SetComputeRootUnorderedAccessView(3, differs_gpu);

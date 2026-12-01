@@ -264,6 +264,18 @@ impl Notes {
         out
     }
 
+    fn any_after(&self, first: usize, last: usize, since: u64) -> bool {
+        let mut shards = shards_of(first, last);
+        while shards != 0 {
+            let shard = shards.trailing_zeros() as usize;
+            shards &= shards - 1;
+            if self.read(shard).written.range(first..last).any(|(_, &at)| at > since) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// The parts `shards` (a bit each), held until dropped: for writing
     /// (`write`) or reading. Taken in order: whoever waits for a part holds
     /// only lower ones, so no two holders wait for each other.
@@ -350,6 +362,11 @@ impl Held<'_> {
                 all
             }
         }
+    }
+
+    fn any_after(&self, first: usize, last: usize, since: u64) -> bool {
+        self.read.iter().any(|s| s.written.range(first..last).any(|(_, &at)| at > since))
+            || self.write.iter().any(|s| s.written.range(first..last).any(|(_, &at)| at > since))
     }
 }
 
@@ -1469,6 +1486,34 @@ pub(crate) fn writes_known(start: usize, end: usize) -> Vec<(usize, u64)> {
 /// asking `since` alone ([`since`]), and with every page only if `all` or
 /// if those could not be had: what it asks and notes is the same.
 pub(crate) fn writes_named(start: usize, end: usize, guarded: bool, since: u64, all: bool) -> Option<Answer> {
+    query_writes(
+        start,
+        end,
+        guarded,
+        |j, first, last, now| since::answer(j, first, last, now, since, all),
+        |j, held, first, last, now| since::answer_held(j, held, first, last, now, since, all),
+    )
+}
+
+/// Like `writes`, but the texture refresh needs only to know whether anything
+/// changed. Adapted from Foxhound #296 to this fork's sharded write journal.
+pub(crate) fn writes_changed(start: usize, end: usize, guarded: bool, since: u64) -> Option<(u64, bool)> {
+    query_writes(
+        start,
+        end,
+        guarded,
+        |j, first, last, now| (now, since == 0 || j.notes.any_after(first, last, since)),
+        |_, held, first, last, now| (now, since == 0 || held.any_after(first, last, since)),
+    )
+}
+
+fn query_writes<T>(
+    start: usize,
+    end: usize,
+    guarded: bool,
+    answer: impl Fn(&Journal, usize, usize, u64) -> T,
+    answer_held: impl Fn(&Journal, &Held<'_>, usize, usize, u64) -> T,
+) -> Option<T> {
     // Guarding asks Windows about the pages and protects them: a lazy view
     // is none to it yet. (Not so a view in the books alone, which is
     // guarded there: [`use_soft_views`].)
@@ -1476,7 +1521,7 @@ pub(crate) fn writes_named(start: usize, end: usize, guarded: bool, since: u64, 
         materialize(start, end.saturating_sub(start));
     }
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-    let of = |j: &Journal, now: u64| since::answer(j, first, last, now, since, all);
+    let of = |j: &Journal, now: u64| answer(j, first, last, now);
     // Asked ahead with the submission's other ranges: the journal has it.
     // (The standing number changes only with the journal held alone, so its
     // notes are all in: a part at a time will do.)
@@ -1487,7 +1532,7 @@ pub(crate) fn writes_named(start: usize, end: usize, guarded: bool, since: u64, 
     let fresh = || {
         let j = journal();
         let held = j.notes.hold(shards_of(first, last), false);
-        since::answer_held(&j, &held, first, last, next_asking(), since, all)
+        answer_held(&j, &held, first, last, next_asking())
     };
     if let Some(known) = ahead(&journal()) {
         return Some(known);
@@ -1578,7 +1623,7 @@ pub(crate) fn writes_named(start: usize, end: usize, guarded: bool, since: u64, 
         }
         j.note_by_asking(&moved, now);
         port7_count(P7_SHARED_NOTES, 1);
-        since::answer_held(&j, &held, first, last, now, since, all)
+        answer_held(&j, &held, first, last, now)
     } else {
         let mut j = journal_mut();
         let now = next_asking();
@@ -1594,6 +1639,27 @@ pub(crate) fn writes_named(start: usize, end: usize, guarded: bool, since: u64, 
         publish(&pages.iter().map(|p| p.0).collect::<Vec<_>>());
     }
     Some(answer)
+}
+
+#[cfg(test)]
+mod texture_change_tests {
+    use super::{Notes, WHOLE, shards_of};
+
+    #[test]
+    fn boolean_query_matches_written_pages_across_shards() {
+        let mut notes = Notes::new();
+        for (page, at) in [(1, 1), (63, 3), (64, 5), (4096, 7)] {
+            notes.note(page, WHOLE, at);
+        }
+        for (first, last) in [(0, 0), (0, 63), (63, 64), (63, 65), (1, 4100), (4094, 4096)] {
+            for since in 0..=8 {
+                let expected = notes.range(first, last).iter().any(|&(_, at)| at > since);
+                assert_eq!(notes.any_after(first, last, since), expected);
+                let held = notes.hold(shards_of(first, last), false);
+                assert_eq!(held.any_after(first, last, since), expected);
+            }
+        }
+    }
 }
 
 /// Whether nothing of `[start, end)` was written that a copy with the notes

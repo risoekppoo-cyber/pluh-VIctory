@@ -162,6 +162,12 @@ const RESOLUTIONS: [&str; 1] = ["4k"];
 /// choice gives way to the option's (`4k`).
 const RETIRED_RESOLUTIONS: [&str; 3] = ["1080", "1440", "1080to1440"];
 const DLSS_MODES: [&str; 5] = ["off", "dlaa", "quality", "balanced", "performance"];
+const RTX5080_SETTINGS: &[(&str, &str)] = &[
+    ("VICTORY_LIGHT_ATLAS_LOCAL", "1"),
+    ("VICTORY_TEXTURE_CHANGE_CHECK", "1"),
+    ("VICTORY_WARM_SCRATCH", "1"),
+    ("VICTORY_LIBRARY_DEFER_STORE", "1"),
+];
 /// The Series S scene heights the F1 menu offers and the DLSS mode of each: the picture
 /// is 1920x1080, the scene that mode's share of it (720: the game's own size, and what
 /// it stays at without DLSS: the title's own FidelityFX path from 540 stopped it at the
@@ -205,6 +211,12 @@ pub(crate) struct Play {
     /// Frames a second at most (30: the title's own rate; 1000: no cap).
     #[arg(long, default_value_t = 1000, value_parser = clap::value_parser!(u32).range(1..=1000))]
     fps: u32,
+    /// Enable the RTX 5080 source changes. Each can be disabled with --set.
+    #[arg(long)]
+    rtx5080: bool,
+    /// Use the current launch options for repeatable benchmarks.
+    #[arg(long)]
+    ignore_saved_settings: bool,
     /// Add or override a switch, as often as needed: `--set VICTORY_X=1`.
     #[arg(long = "set", value_name = "NAME=VALUE")]
     more: Vec<String>,
@@ -411,6 +423,9 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         .unwrap_or(o.fps);
 
     let mut s: BTreeMap<String, String> = SETTINGS.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
+    if o.rtx5080 {
+        s.extend(RTX5080_SETTINGS.iter().map(|(key, value)| ((*key).to_owned(), (*value).to_owned())));
+    }
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
     let (mut dlss_on, mut framegen_x) = (false, None);
     if dlss != "off"
@@ -513,7 +528,7 @@ fn log_file(logs: &Path) -> Result<PathBuf> {
         .filter(|p| {
             p.file_name().is_some_and(|n| {
                 let s = n.to_string_lossy();
-                s.starts_with(LOG_PREFIX) || s.starts_with("victory-nvidia-play-") || s.starts_with("play-")
+                s.starts_with(LOG_PREFIX)
             })
         })
         .collect();
@@ -526,7 +541,7 @@ fn log_file(logs: &Path) -> Result<PathBuf> {
 }
 
 /// The start of the built-in launcher's log names.
-const LOG_PREFIX: &str = "whiplash-nvidia-play-";
+const LOG_PREFIX: &str = "victory-pluh-play-";
 
 /// At a start without NVIDIA's files: says where to put them (this build
 /// downloads nothing). `picked`: DLSS was turned on in the F1 menu, which
@@ -731,7 +746,11 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     let home = home()?;
     std::fs::create_dir_all(&home).with_context(|| format!("creating {}", home.display()))?;
     let menu_file = home.join("victory-settings.txt");
-    let menu = parse_menu(&std::fs::read_to_string(&menu_file).unwrap_or_default());
+    let menu = if o.ignore_saved_settings {
+        Vec::new()
+    } else {
+        parse_menu(&std::fs::read_to_string(&menu_file).unwrap_or_default())
+    };
     let picked = menu.iter().rev().find(|(k, _)| k == "VICTORY_MENU_DLSS").map(|(_, v)| v.as_str());
     if picked.unwrap_or(o.dlss.as_str()) != "off" && streamline_dir(&here).is_none() {
         offer_dlss(picked.is_some_and(|d| DLSS_MODES.contains(&d)));
@@ -795,7 +814,7 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         && let Some(mark) = warmup_mark(&home, &program)
         && !mark.exists()
     {
-        println!("First start of this version of whiplash-nvidia.exe: the game restarts by itself {WARMUP_SECONDS} seconds after it");
+        println!("First start of this version of VIctory-Pluh: the game restarts by itself {WARMUP_SECONDS} seconds after it");
         println!("loads into the game (press A at the title screen), once (a new version's first run otherwise stays at about 14 fps).");
         s.insert("VICTORY_WARMUP_RESTART".to_owned(), WARMUP_SECONDS.to_string());
         s.insert("VICTORY_WARMUP_MARK".to_owned(), mark.to_string_lossy().into_owned());
@@ -850,7 +869,7 @@ fn quoted(text: &str) -> String {
 /// again with (`VICTORY_MENU_ARGS`, after `& '<victory.exe>'` in PowerShell):
 /// this start's own options, so those given on the command line (`--series-s`,
 /// `--dlss`, `--framegen`, `--set` ...) are kept. Values saved in the F1 menu
-/// still win over them, as at every start. A preload is not asked again.
+/// still apply unless the launch ignored them. A preload is not asked again.
 fn restart_args(o: &Play, exe: &Path) -> String {
     let mut args = vec!["play".to_owned(), quoted(&exe.to_string_lossy())];
     if o.series_s {
@@ -864,6 +883,12 @@ fn restart_args(o: &Play, exe: &Path) -> String {
         args.push("--framegen-ready".to_owned());
     }
     args.extend(["--fg-type".to_owned(), quoted(&o.fg_type), "--fps".to_owned(), o.fps.to_string()]);
+    if o.rtx5080 {
+        args.push("--rtx5080".to_owned());
+    }
+    if o.ignore_saved_settings {
+        args.push("--ignore-saved-settings".to_owned());
+    }
     for more in &o.more {
         args.extend(["--set".to_owned(), quoted(more)]);
     }
@@ -895,9 +920,26 @@ mod tests {
             no_framegen_ready: false,
             fg_type: "auto".to_owned(),
             fps: 1000,
+            rtx5080: false,
+            ignore_saved_settings: false,
             more: Vec::new(),
             preload: false,
         }
+    }
+
+    #[test]
+    fn rtx5080_profile_requires_opt_in_and_individual_settings_can_override_it() {
+        let mut o = options();
+        let (base, _) = settings(&o, &[], None);
+        assert!(!base.contains_key("VICTORY_WARM_SCRATCH"));
+        o.rtx5080 = true;
+        o.more.push("VICTORY_WARM_SCRATCH=0".to_owned());
+        let (tuned, _) = settings(&o, &[], None);
+        assert_eq!(tuned["VICTORY_WARM_SCRATCH"], "0");
+        for &(key, _) in RTX5080_SETTINGS.iter().filter(|&&(key, _)| key != "VICTORY_WARM_SCRATCH") {
+            assert_eq!(tuned[key], "1");
+        }
+        assert_eq!(tuned["VICTORY_WC_NO_BACK"], base["VICTORY_WC_NO_BACK"]);
     }
 
     #[test]
@@ -911,13 +953,13 @@ mod tests {
         let exe = Path::new(r"D:\Titles\The Title's\title.exe");
         let first = [
             "x", "--series-s", "--dlss", "performance", "--framegen", "2", "--fg-type", "dlss", "--set", "VICTORY_MFG_UNLOCKER=1", "--set",
-            "VICTORY_X=a b", "--preload",
+            "VICTORY_X=a b", "--preload", "--rtx5080", "--ignore-saved-settings",
         ];
         let o = Line::try_parse_from(first).unwrap().play;
         let args = restart_args(&o, exe);
         assert_eq!(
             args,
-            r"play 'D:\Titles\The Title''s\title.exe' --series-s --res '4k' --dlss 'performance' --framegen 2 --fg-type 'dlss' --fps 1000 --set 'VICTORY_MFG_UNLOCKER=1' --set 'VICTORY_X=a b'"
+            r"play 'D:\Titles\The Title''s\title.exe' --series-s --res '4k' --dlss 'performance' --framegen 2 --fg-type 'dlss' --fps 1000 --rtx5080 --ignore-saved-settings --set 'VICTORY_MFG_UNLOCKER=1' --set 'VICTORY_X=a b'"
         );
         // Read back as PowerShell reads it: the same options again, and no preload.
         let mut words: Vec<String> = Vec::new();

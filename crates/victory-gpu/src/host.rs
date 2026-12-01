@@ -1033,6 +1033,9 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
         if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
             text.push_str(&format!("; device removed: {e}"));
             log_removal_context();
+            if dred_light() && !text.contains("breadcrumbs") {
+                text.push_str(&host.removal_data(&[]));
+            }
         }
         match host.log_messages() {
             Some(first) => text.push_str(&format!("; debug layer: {first}")),
@@ -2995,7 +2998,7 @@ pub(crate) fn dred_on() -> bool {
 pub(crate) fn dred_light() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        cfg!(feature = "diagnostics") && std::env::var_os("VICTORY_D3D12_DRED").is_some_and(|v| v == "light")
+        std::env::var_os("VICTORY_D3D12_DRED").is_some_and(|v| v == "light")
     })
 }
 
@@ -3216,8 +3219,13 @@ impl<T> Spare<T> {
     /// fewest bytes kept since the last trim (none of those was asked for in
     /// all that time), to be freed.
     fn trim(&mut self) -> Vec<(T, u64)> {
+        self.trim_idle_above(0)
+    }
+
+    /// Keep the recent working set and at least `floor` bytes when available.
+    fn trim_idle_above(&mut self, floor: u64) -> Vec<(T, u64)> {
         let mut out = Vec::new();
-        let mut left = self.low;
+        let mut left = self.low.min(self.bytes.saturating_sub(floor));
         while let Some(at) = self.kept.iter().position(|(_, s)| *s <= left) {
             let (thing, size) = self.kept.remove(at);
             left -= size;
@@ -3242,6 +3250,11 @@ impl<T> Spare<T> {
 
 /// Scratch chunks no list holds.
 static SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
+
+fn warm_scratch() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WARM_SCRATCH").is_some_and(|v| v == "1"))
+}
 
 /// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one.
 fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
@@ -3299,7 +3312,9 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     }
     // With `VICTORY_ALLOCATOR_TRIM=1`, every ten seconds: the chunks kept all
     // that while and never taken go too. No list holds them.
-    if allocator_trim().is_some() {
+    if allocator_trim().is_some()
+        && !(warm_scratch() && crate::residency::commit_tier() >= crate::residency::ResidencyTier::Yellow)
+    {
         static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let now = now_ms();
         let last = LAST.load(Ordering::Relaxed);
@@ -3327,10 +3342,13 @@ pub(crate) static SPARE_TRIMMED: std::sync::atomic::AtomicU64 = std::sync::atomi
 fn trim_spare_chunks_to(keep: u64) {
     let freed: Vec<(Chunk, u64)> = {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        if spare.bytes <= keep {
+        if keep != 0 && warm_scratch() {
+            // Stas / VIctory-NVIDIA #3381: keep recently borrowed scratch during
+            // routine pressure sweeps. Emergency trimming still empties the pool.
+            spare.trim_idle_above(keep)
+        } else if spare.bytes <= keep {
             return;
-        }
-        if keep == 0 {
+        } else if keep == 0 {
             spare.bytes = 0;
             spare.low = 0;
             std::mem::take(&mut spare.kept)
@@ -3372,6 +3390,7 @@ struct CardWork {
     fetch: Prelude,
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
+    batch_compare: Option<(ID3D12RootSignature, ID3D12PipelineState)>,
     /// One dword per piece compared, odd where the piece differs: PC
     /// memory, mapped (buffer, mapping, bytes).
     differs: (ID3D12Resource, usize, u64),
@@ -3403,6 +3422,16 @@ static CARD_WORK: Mutex<Option<CardWork>> = Mutex::new(None);
 /// 82 on the card (capture replay1, 405 of them), most of it waiting for
 /// those steps.
 pub(crate) const CARD_COMPARE: &str = r#"
+#ifdef PLUH_BATCH
+#define RS "RootConstants(num32BitConstants=52, b0), SRV(t0), UAV(u0), UAV(u1)"
+cbuffer Batch : register(b0) {
+    uint size;
+    uint skew;
+    uint compare;
+    uint count;
+    uint4 jobs[12]; // first piece, length, result dword, end group
+};
+#else
 #define RS "RootConstants(num32BitConstants=6, b0), SRV(t0), UAV(u0), UAV(u1)"
 cbuffer Span : register(b0) {
     uint first;    // the first piece
@@ -3412,6 +3441,7 @@ cbuffer Span : register(b0) {
     uint out_at;   // the first piece's dword in `differs`, in bytes
     uint compare;  // 0: the hashes are stored; else compared with those stored (2: and then stored)
 };
+#endif
 ByteAddressBuffer now : register(t0);
 // 16 bytes per piece of the copy: the hash of its bytes when they were
 // last sent up (or hashed whole, the first time).
@@ -3421,7 +3451,21 @@ groupshared uint4 parts[64];
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
-    uint piece = first + id.x;
+    uint group = id.x;
+#ifdef PLUH_BATCH
+    uint n = 0;
+    uint begin = 0;
+    [loop]
+    while (n < count && group >= jobs[n].w) {
+        begin = jobs[n].w;
+        ++n;
+    }
+    if (n >= count) return;
+    group -= begin;
+    uint first = jobs[n].x;
+    uint out_at = jobs[n].z * 4u;
+#endif
+    uint piece = first + group;
     uint lo = piece * 65536u;
     lo = lo > skew ? lo - skew : 0u;
     uint hi = min((piece + 1u) * 65536u - skew, size);
@@ -3474,7 +3518,7 @@ void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
     if (compare != 0u) {
         // The flag, and above it 31 bits of the hash (`torn`).
         uint folded = h.x ^ (h.y * 3u) ^ (h.z * 5u) ^ (h.w * 7u);
-        differs.Store(out_at + id.x * 4u, (folded << 1u) | (any(h != hashes.Load4(piece * 16u)) ? 1u : 0u));
+        differs.Store(out_at + group * 4u, (folded << 1u) | (any(h != hashes.Load4(piece * 16u)) ? 1u : 0u));
         // With the copy-back on its own thread: the next compare of the
         // piece finds what is written from here on.
         if (compare == 2u) hashes.Store4(piece * 16u, h);
@@ -5424,6 +5468,8 @@ pub(crate) fn sends_own() -> bool {
 pub(crate) use send::{goes_as_words, words_under};
 #[cfg(feature = "diagnostics")]
 pub(crate) mod spans;
+pub(crate) mod compare_batch;
+mod readback_batch;
 mod torn;
 #[cfg(feature = "diagnostics")]
 mod traffic;
@@ -6053,7 +6099,7 @@ impl Host {
         })
     }
 
-    fn make_card_work(&self) -> windows::core::Result<CardWork> {
+    fn card_pipeline(&self, source: &str) -> windows::core::Result<(ID3D12RootSignature, ID3D12PipelineState)> {
         use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
         use windows::Win32::Graphics::Direct3D::ID3DBlob;
         let mut code: Option<ID3DBlob> = None;
@@ -6061,8 +6107,8 @@ impl Host {
         // pointer is ours.
         unsafe {
             D3DCompile(
-                CARD_COMPARE.as_ptr().cast(),
-                CARD_COMPARE.len(),
+                source.as_ptr().cast(),
+                source.len(),
                 windows::core::s!("card compare"),
                 None,
                 None,
@@ -6075,12 +6121,6 @@ impl Host {
             )?;
         }
         let code = code.ok_or_else(windows::core::Error::empty)?;
-        let list = || self.make_prelude().ok_or_else(windows::core::Error::empty);
-        // A megabyte of results: 262,144 pieces, 16 GB of declared ranges
-        // in one submission.
-        const RESULTS: u64 = 1 << 20;
-        let (differs, data) = self.shared_buffer(RESULTS).ok_or_else(windows::core::Error::empty)?;
-        name(&differs, || "card compare results".into());
         // SAFETY: the blob's own bytes; the root signature is inside the
         // shader.
         unsafe {
@@ -6094,20 +6134,46 @@ impl Host {
                 },
                 ..Default::default()
             })?;
-            #[cfg(feature = "diagnostics")]
-            name(&pso, || crate::replay::play::COMPARE.into());
-            Ok(CardWork {
-                sync: vec![list()?],
-                check: vec![list()?],
-                fetch: list()?,
-                root,
-                pso,
-                differs: (differs, data as usize, RESULTS),
-                fetched: None,
-                taken: 0,
-                out: 0,
-            })
+            Ok((root, pso))
         }
+    }
+
+    fn make_card_work(&self) -> windows::core::Result<CardWork> {
+        let (root, pso) = self.card_pipeline(CARD_COMPARE)?;
+        #[cfg(feature = "diagnostics")]
+        name(&pso, || crate::replay::play::COMPARE.into());
+        let batch_compare = if crate::switch::on("VICTORY_PLUH_COMPARE_BATCH") {
+            match self.card_pipeline(&format!("#define PLUH_BATCH 1\n{CARD_COMPARE}")) {
+                Ok(pipeline) => {
+                    tracing::info!("Pluh batched GPU compare pipeline ready");
+                    Some(pipeline)
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "Pluh batched GPU compare pipeline unavailable");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let list = || self.make_prelude().ok_or_else(windows::core::Error::empty);
+        // A megabyte of results: 262,144 pieces, 16 GB of declared ranges
+        // in one submission.
+        const RESULTS: u64 = 1 << 20;
+        let (differs, data) = self.shared_buffer(RESULTS).ok_or_else(windows::core::Error::empty)?;
+        name(&differs, || "card compare results".into());
+        Ok(CardWork {
+            sync: vec![list()?],
+            check: vec![list()?],
+            fetch: list()?,
+            root,
+            pso,
+            batch_compare,
+            differs: (differs, data as usize, RESULTS),
+            fetched: None,
+            taken: 0,
+            out: 0,
+        })
     }
 
     /// Before a submission's lists run, for copies in the card's memory
@@ -6462,18 +6528,30 @@ impl Host {
                             }),
                         },
                     }]);
-                    list.SetComputeRootSignature(&work.root);
-                    list.SetPipelineState(&work.pso);
-                    list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
-                    for r in plan.ranges.iter().filter(|r| r.compared) {
+                    let mut ranges = plan.ranges.iter().filter(|r| r.compared).peekable();
+                    let mut batching = None;
+                    while let Some(r) = ranges.next() {
                         let (Some((Some(before), _)), size) = (r.shadow.card_meta(), r.shadow.card_hash_size()) else {
                             continue;
                         };
+                        let mode = if flown && !r.picked { 2 } else { 1 };
+                        let batch = work.batch_compare.as_ref().map(|_| compare_batch::take(r, &mut ranges, size as u32, mode));
+                        let use_batch = batch.as_ref().is_some_and(|batch| batch.words[3] > 1);
+                        if batching != Some(use_batch) {
+                            let (root, pso) = if use_batch { { let (root, pso) = work.batch_compare.as_ref().unwrap(); (root, pso) } } else { (&work.root, &work.pso) };
+                            list.SetComputeRootSignature(root);
+                            list.SetPipelineState(pso);
+                            list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
+                            batching = Some(use_batch);
+                        }
                         list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
                         list.SetComputeRootUnorderedAccessView(2, before.gpu_address());
-                        // (What is only looked at keeps its hashes: what
-                        // changed there is the next declared range's to land.)
-                        card_pass(list, &r.span, size as u32, r.at, if flown && !r.picked { 2 } else { 1 });
+                        if let Some(batch) = batch.filter(|_| use_batch) {
+                            list.SetComputeRoot32BitConstants(0, compare_batch::WORDS as u32, batch.words.as_ptr().cast(), 0);
+                            list.Dispatch(batch.groups, 1, 1);
+                        } else {
+                            card_pass(list, &r.span, size as u32, r.at, mode);
+                        }
                         CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
                     }
                     list.Close()?;
@@ -6623,10 +6701,7 @@ impl Host {
                     if upcheck::on() {
                         upcheck::declared(r.shadow.id(), r.span.from as usize, r.span.to as usize);
                     }
-                    for p in 0..r.span.pieces {
-                        if fetched.binary_search(&(copy, r.span.first + p)).is_err() {
-                            continue;
-                        }
+                    let mut include = |p| {
                         let (lo, hi) = r.shadow.card_piece(&r.span, p);
                         if lo < hi && !seen.contains(&(copy, lo, hi)) {
                             let key = (r.shadow.id(), r.shadow.span().0 as usize + lo, hi - lo);
@@ -6634,7 +6709,7 @@ impl Host {
                                 land::count(land::stat::HAD, 1);
                                 land::count(land::stat::HAD_BYTES, (hi - lo) as u64);
                                 if land::skip_on() {
-                                    continue;
+                                    return;
                                 }
                             }
                             if upcheck::on() {
@@ -6643,6 +6718,15 @@ impl Host {
                             seen.insert((copy, lo, hi));
                             pieces.push((r.shadow.clone(), lo, hi, total));
                             total += (hi - lo) as u64;
+                        }
+                    };
+                    if readback_batch::enabled() {
+                        readback_batch::selected(&fetched, copy, r.span.first, r.span.pieces).for_each(include);
+                    } else {
+                        for p in 0..r.span.pieces {
+                            if fetched.binary_search(&(copy, r.span.first + p)).is_ok() {
+                                include(p);
+                            }
                         }
                     }
                     crate::shadow::CARD_STATS[2].fetch_add(u64::from(r.span.pieces), Ordering::Relaxed);
@@ -6720,8 +6804,15 @@ impl Host {
             (|| -> windows::core::Result<u64> {
                 allocator.Reset()?;
                 list.Reset(&allocator, None)?;
-                for (shadow, lo, hi, at) in check.as_ref().map_or(&pieces, |c| &c.copies) {
-                    list.CopyBufferRegion(&buffer, *at, &shadow.buffer, *lo as u64, (*hi - *lo) as u64);
+                let copies = check.as_ref().map_or(&pieces, |c| &c.copies);
+                if readback_batch::enabled() {
+                    readback_batch::record(copies, |shadow, lo, hi, at| {
+                        list.CopyBufferRegion(&buffer, at, &shadow.buffer, lo as u64, (hi - lo) as u64);
+                    });
+                } else {
+                    for (shadow, lo, hi, at) in copies {
+                        list.CopyBufferRegion(&buffer, *at, &shadow.buffer, *lo as u64, (*hi - *lo) as u64);
+                    }
                 }
                 list.Close()?;
                 let lists = [Some(list.cast::<ID3D12CommandList>()?)];
@@ -14294,6 +14385,24 @@ mod spare {
         assert_eq!(gone.iter().map(|g| g.0).collect::<Vec<_>>(), vec![1, 2], "the oldest go");
         assert_eq!(spare.bytes, 4);
         assert_eq!(spare.take(4), Some(3));
+    }
+
+    #[test]
+    fn pressure_trim_keeps_the_working_set_and_the_floor() {
+        let mut spare = Spare::new();
+        for thing in 1..=4 {
+            assert_eq!(spare.give(thing, 4, 16), None);
+        }
+        assert!(spare.trim_idle_above(8).is_empty());
+        for thing in [4, 3, 2] {
+            assert_eq!(spare.take(4), Some(thing));
+        }
+        for thing in [2, 3, 4] {
+            assert_eq!(spare.give(thing, 4, 16), None);
+        }
+        assert_eq!(spare.trim_idle_above(8), vec![(1, 4)]);
+        assert_eq!(spare.trim_idle_above(8), vec![(2, 4)]);
+        assert!(spare.trim_idle_above(8).is_empty());
     }
 }
 

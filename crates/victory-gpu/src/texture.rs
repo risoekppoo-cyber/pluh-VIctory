@@ -1613,8 +1613,17 @@ impl Staging {
         if alone && !exact && last.hash.is_some() {
             return 0;
         }
-        if !alone && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, false)) {
-            if !exact && last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked) {
+        static CHANGE_CHECK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let check = |guarded, since| {
+            if *CHANGE_CHECK.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_CHANGE_CHECK").is_some_and(|v| v == "1")) {
+                crate::watch::writes_changed(start, start + size, guarded, since)
+            } else {
+                crate::watch::writes(start, start + size, guarded)
+                    .map(|(now, pages)| (now, since == 0 || pages.iter().any(|&(_, at)| at > since)))
+            }
+        };
+        if !alone && let Some((now, changed)) = waited(1, || check(false, last.asked)) {
+            if !exact && !changed {
                 return 0;
             }
             last.asked = now;
@@ -1643,10 +1652,10 @@ impl Staging {
         let mut blind = false;
         if !alone
             && *GUARD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_GUARD").is_none_or(|v| v != "0"))
-            && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, true))
+            && let Some((now, changed)) = waited(1, || check(true, last.asked))
         {
             const HASH_EVERY: u64 = 8;
-            let unwritten = last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked);
+            let unwritten = !changed;
             last.asked = now;
             let frame = crate::frame::current();
             let turn = frame
