@@ -1526,6 +1526,17 @@ fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> Vec<u8> {
     unsafe { std::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) }.to_vec()
 }
 
+/// Reuse a host root signature whose serialized form matches one already
+/// made in this process (`VICTORY_ROOT_SIGNATURE_CACHE=1`; off by default,
+/// which makes a fresh root signature every time). D3D12 root
+/// signatures are immutable and identified by their serialized description,
+/// so reusing the object is semantically identical; the cache saves the
+/// driver work of creating a duplicate.
+fn root_signature_cache_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ROOT_SIGNATURE_CACHE").is_some_and(|v| v == "1"))
+}
+
 fn root_signature(
     device: &ID3D12Device,
     params: &[D3D12_ROOT_PARAMETER1],
@@ -1569,7 +1580,24 @@ fn root_signature(
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
         let bytes =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-        Ok((device.CreateRootSignature(0, bytes)?, bytes.to_vec()))
+        let bytes_vec = bytes.to_vec();
+        if root_signature_cache_on() {
+            static CACHE: std::sync::OnceLock<
+                std::sync::Mutex<std::collections::HashMap<Vec<u8>, ID3D12RootSignature>>,
+            > = std::sync::OnceLock::new();
+            let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+            if let Ok(guard) = cache.lock() {
+                if let Some(root) = guard.get(&bytes_vec) {
+                    return Ok((root.clone(), bytes_vec));
+                }
+            }
+            let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
+            if let Ok(mut guard) = cache.lock() {
+                guard.entry(bytes_vec.clone()).or_insert_with(|| root.clone());
+            }
+            return Ok((root, bytes_vec));
+        }
+        Ok((device.CreateRootSignature(0, bytes)?, bytes_vec))
     }
 }
 
