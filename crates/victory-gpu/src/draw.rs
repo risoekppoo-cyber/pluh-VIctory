@@ -3629,15 +3629,19 @@ pub(crate) fn table_constant_scratch(
     slot: (usize, u32),
 ) -> Option<(*mut u8, u32)> {
     let len = table_constants_len(size);
-    if crate::host::submit_fast() {
+    let (buffer, base_gpu, gpu, to) = if crate::host::submit_fast() {
         let (buffer, buffer_gpu, gpu, to) = list.scratch_held_gpu(u64::from(len))?;
-        list.defer_constants(to, address as *const u8, len as usize, size as usize, slot);
-        host.constant_at_gpu(index, &buffer, buffer_gpu, gpu, len);
-        return Some((to, len));
-    }
-    let (buffer, gpu, to) = list.scratch_held(u64::from(len))?;
+        (buffer, Some(buffer_gpu), gpu, to)
+    } else {
+        let (buffer, gpu, to) = list.scratch_held(u64::from(len))?;
+        (buffer, None, gpu, to)
+    };
     list.defer_constants(to, address as *const u8, len as usize, size as usize, slot);
-    host.constant_at(index, &buffer, gpu, len);
+    if let Some(base_gpu) = base_gpu {
+        host.constant_at_gpu(index, &buffer, base_gpu, gpu, len);
+    } else {
+        host.constant_at(index, &buffer, gpu, len);
+    }
     Some((to, len))
 }
 

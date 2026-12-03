@@ -260,7 +260,8 @@ fn by_cost_claims_an_expensive_short_item_first() {
     assert_eq!(by_cost.claim(0), &[2_000]);
     let (a, b) = (makespan(&by_length, &costs, threads), makespan(&by_cost, &costs, threads));
     assert!(b < a, "by cost {b} ns, by length {a} ns");
-    assert!(b <= costs.iter().sum::<u64>() / threads as u64 + 64_000, "by cost within a claim of even: {b}");
+    // The expensive item is indivisible and longer than an even share of all work.
+    assert_eq!(b, costs[2_000], "by cost reaches the lower bound");
 }
 
 /// By cost: every item once, and the copies as the pass off leaves them,
