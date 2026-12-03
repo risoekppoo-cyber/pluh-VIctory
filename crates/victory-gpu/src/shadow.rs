@@ -87,6 +87,43 @@ impl CopiedState {
     }
 }
 
+/// The latest byte range taken as of one asking. Writers are serialized by
+/// `Shadow::copied`. Readers give up if a writer intersects their read.
+#[derive(Default)]
+struct RefreshFloor {
+    sequence: AtomicU64,
+    from: AtomicUsize,
+    to: AtomicUsize,
+    floor: AtomicU64,
+}
+
+impl RefreshFloor {
+    fn record(&self, from: usize, to: usize, floor: u64) {
+        // One total order for the range, floor and sequence. A reader that
+        // sees the same even sequence twice saw one complete publication.
+        self.sequence.fetch_add(1, Ordering::SeqCst);
+        self.from.store(from, Ordering::SeqCst);
+        self.to.store(to, Ordering::SeqCst);
+        self.floor.store(floor, Ordering::SeqCst);
+        self.sequence.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn get(&self, from: usize, to: usize) -> Option<(u64, u64)> {
+        let sequence = self.sequence.load(Ordering::SeqCst);
+        let floor = self.floor.load(Ordering::SeqCst);
+        (sequence.is_multiple_of(2)
+            && floor != 0
+            && self.from.load(Ordering::SeqCst) <= from
+            && to <= self.to.load(Ordering::SeqCst)
+            && self.unchanged(sequence))
+            .then_some((sequence, floor))
+    }
+
+    fn unchanged(&self, sequence: u64) -> bool {
+        self.sequence.load(Ordering::SeqCst) == sequence
+    }
+}
+
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
     /// Title memory's pages of 4 KiB (from the one `start` lies in on), a bit
@@ -111,6 +148,7 @@ pub(crate) struct Shadow {
     /// after which it was last copied (0: never), plus two whole-range
     /// shortcuts ([`Shadow::copy_stale`]).
     copied: RwLock<CopiedState>,
+    refresh_floor: RefreshFloor,
     /// Whether the memory is write-watched: unknown, yes, no.
     watched: AtomicU8,
     /// Ranges shaders of a submission not yet copied back may be writing:
@@ -4524,6 +4562,9 @@ impl Shadow {
         let base = self.start as usize / PAGE;
         let idx = (va / PAGE).saturating_sub(base);
         let mut copied = self.copied.write().unwrap_or_else(|e| e.into_inner());
+        if crate::host::fast::refresh_shortcuts() {
+            self.refresh_floor.record(0, 0, 0);
+        }
         if let Some(slot) = copied.pages.get_mut(idx) {
             *slot = 0;
         }
@@ -4627,6 +4668,7 @@ impl Shadow {
             start,
             len,
             copied: RwLock::new(CopiedState::new(pages as usize)),
+            refresh_floor: RefreshFloor::default(),
             watched: AtomicU8::new(0),
             pending: Mutex::default(),
             has_pending: Default::default(),
@@ -5721,10 +5763,36 @@ impl Shadow {
         NothingNewPrep::Fallback
     }
 
+    /// Same watch proof as `nothing_new_prep`, with a previously copied byte
+    /// span as the floor. A miss leaves all decisions to the usual refresh.
+    /// Takes no shadow lock, so callers may hold the journal across a batch.
+    pub(crate) fn refresh_floor_clean(&self, from: usize, to: usize, journal: &crate::watch::JournalRead) -> bool {
+        let from = from.max(self.start as usize);
+        let to = to.min((self.start + self.len) as usize);
+        if self.place.is_some() || from >= to {
+            return true;
+        }
+        let Some((sequence, floor)) = self.refresh_floor.get(from, to) else {
+            return false;
+        };
+        matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED)
+            && !self.has_pending.load(Ordering::Acquire)
+            && !self.has_owned()
+            && crate::watch::nothing_new_floor(journal, from, to, floor)
+            && self.refresh_floor.unchanged(sequence)
+    }
+
     /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no
     /// shader writes.
     fn update_free(&self, from: usize, to: usize, mode: named::Mode) -> usize {
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
+            // A single watch page has at most one journal entry. Take that
+            // page's answer directly instead of looking up a copied range
+            // floor and searching the process-wide index of newer writes.
+            let direct_page = mode == named::Mode::On
+                && from / PAGE == (to - 1) / PAGE
+                && crate::host::fast::refresh_shortcuts();
+            let mode = if direct_page { named::Mode::Off } else { mode };
             let floor = if mode != named::Mode::Off
                 && crate::watch::light()
                 && !self.is_sparse()
@@ -5739,7 +5807,11 @@ impl Shadow {
             let t_wn = crate::host::submit_split_on().then(std::time::Instant::now);
             let answer = crate::watch::writes_named(from, to, true, floor, mode != named::Mode::On || floor == 0);
             if let Some(t) = t_wn {
-                crate::host::STEPS_SPLIT[6].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                let ns = t.elapsed().as_nanos() as u64;
+                crate::host::STEPS_SPLIT[6].fetch_add(ns, Ordering::Relaxed);
+                if direct_page {
+                    crate::host::fast::note_direct_page(ns);
+                }
             }
             #[cfg(feature = "diagnostics")]
             named::asked(answer.as_ref().is_some_and(|a| a.named.is_some()), asking.elapsed());
@@ -6026,7 +6098,12 @@ impl Shadow {
         if skipped_owned_pages > 0 {
             crate::gpu_owned::note_skipped_refresh(skipped_owned_pages * PAGE as u64);
         }
-        let runs = by_parts(runs, &again_at, &crate::watch::parts_written(&again_at));
+        let shortcuts = crate::host::fast::refresh_shortcuts();
+        let runs = if shortcuts && again_at.is_empty() {
+            runs
+        } else {
+            by_parts(runs, &again_at, &crate::watch::parts_written(&again_at))
+        };
         if let Some(t) = t_walk {
             crate::host::STEPS_SPLIT[7].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
@@ -6034,6 +6111,9 @@ impl Shadow {
         if crate::watch::light() && skipped_owned_pages == 0 && skipped_uncommitted_pages == 0 && !block_ranged_update {
             // All of the range is in the copy as of this asking.
             copied.record_ranged(from, to, now);
+            if shortcuts && !is_sparse && !has_owned_here {
+                self.refresh_floor.record(from, to, now);
+            }
         }
         bytes
     }

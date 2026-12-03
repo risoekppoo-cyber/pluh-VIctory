@@ -12307,6 +12307,7 @@ fn submit_split_line(frames: f64) {
             st[8],
             st[9],
         );
+        fast::refresh_split_line(frames);
         crate::watch::ask_split_line(frames);
         let cs = [0, 1, 2, 3].map(|i| CARD_CLOCK_SPLIT[i].swap(0, Ordering::Relaxed));
         tracing::info!(
@@ -13571,6 +13572,10 @@ impl Batch {
         // (Renderer port #6: offload `nothing_new` checks only when the batch is
         // large enough to amortize worker wakeups on 8-core CPUs.)
         let many = spans.len() > FEW || (wide_plan() || crate::watch::port_guard_plan()) && spans.len() + due.len() >= 64;
+        if fast::refresh_shortcuts() && !join::late() && crate::watch::light() {
+            let skipped = fast::prefilter(&mut spans);
+            FLUSHES[2].fetch_add(skipped as u64, Ordering::Relaxed);
+        }
         if !many {
             let _known = crate::timeline::span("refreshes in front: those known to copy nothing");
             let all = spans.len();
@@ -13752,6 +13757,10 @@ impl Batch {
         // once a frame: on the threads, below.)
         const FEW: usize = 256;
         let light = crate::watch::light();
+        if light && fast::refresh_shortcuts() {
+            let skipped = fast::prefilter(&mut self.refreshes);
+            FLUSHES[2].fetch_add(skipped as u64, Ordering::Relaxed);
+        }
         // Renderer port #6: looked at on the threads beside when large enough to
         // amortize worker wakeups on 8-core CPUs.
         let beside = light && (wide_plan() || crate::watch::port_guard_plan()) && wide_refresh() && self.refreshes.len() >= 64;
@@ -16819,6 +16828,134 @@ mod refresh_tests {
             }
             batch.flush();
         }
+        crate::watch::ask_once_end();
+    }
+
+    fn refresh_fast_test_copy(start: usize, len: usize) -> (Arc<Shadow>, *mut u8) {
+        let data = memory(len);
+        assert!(!data.is_null());
+        (Shadow::unbacked(start as u64, data, len as u64, false), data)
+    }
+
+    fn refresh_fast_test_write(at: usize, value: u8) {
+        // SAFETY: each caller writes its own allocated title bytes on this thread.
+        unsafe { (at as *mut u8).write_volatile(value) };
+    }
+
+    fn refresh_fast_test_byte(at: *const u8) -> u8 {
+        // SAFETY: a byte in the test's copy, read after its refresh has joined.
+        unsafe { at.read_volatile() }
+    }
+
+    fn refresh_fast_test_skips() -> usize {
+        usize::from(super::fast::refresh_shortcuts() && crate::watch::light() && crate::watch::once())
+    }
+
+    #[test]
+    fn submit_refresh_fast_rechecks_after_clean_within_and_across_submissions() {
+        let _one = crate::watch::lock_standing_asking();
+        let start = title(PAGE, false);
+        let (shadow, data) = refresh_fast_test_copy(start, PAGE);
+        let span = (shadow.clone(), start, start + PAGE);
+        let ranges = [(start, start + PAGE)];
+        let mut batch = Batch::default();
+        refresh_fast_test_write(start, 11);
+        crate::watch::ask_once(&ranges);
+        assert_eq!(super::fast::prefilter(&mut vec![span.clone()]), 0);
+        batch.refresh_spans(vec![span.clone()], Vec::new(), crate::timeline::span("test front refresh"));
+        batch.join_front();
+        assert_eq!(refresh_fast_test_byte(data), 11);
+        assert_eq!(super::fast::prefilter(&mut vec![span.clone()]), refresh_fast_test_skips());
+        assert!(!batch.ahead.is_empty());
+
+        // A submission step may write after a clean check. It invalidates
+        // the batch's plan and reports the new write to the standing journal.
+        batch.title_written_range(start, 1);
+        assert!(batch.ahead.is_empty());
+        refresh_fast_test_write(start, 22);
+        crate::watch::wrote(start, 1);
+        assert_eq!(super::fast::prefilter(&mut vec![span.clone()]), 0);
+        batch.add(&shadow, start, PAGE);
+        batch.flush();
+        assert_eq!(refresh_fast_test_byte(data), 22);
+        crate::watch::ask_once_end();
+
+        // A title store between submissions need not call `watch::wrote`.
+        refresh_fast_test_write(start, 33);
+        crate::watch::ask_once(&ranges);
+        assert_eq!(super::fast::prefilter(&mut vec![span]), 0);
+        batch.add(&shadow, start, PAGE);
+        batch.flush();
+        crate::watch::ask_once_end();
+        assert_eq!(refresh_fast_test_byte(data), 33);
+    }
+
+    #[test]
+    fn submit_refresh_fast_partial_repeat_keeps_uncovered_overlap_dirty() {
+        let _one = crate::watch::lock_standing_asking();
+        let start = title(PAGE, false);
+        let (shadow, data) = refresh_fast_test_copy(start, PAGE);
+        let left = (shadow.clone(), start + 100, start + 300);
+        let overlap = (shadow.clone(), start + 240, start + 420);
+        let named = crate::shadow::named::Mode::On;
+        let ranges = [(start, start + PAGE)];
+        refresh_fast_test_write(start + 150, 1);
+        refresh_fast_test_write(start + 400, 2);
+        crate::watch::ask_once(&ranges);
+        shadow.update_as(left.1, left.2 - left.1, named);
+        assert_eq!(super::fast::prefilter(&mut vec![left.clone()]), refresh_fast_test_skips());
+        assert_eq!(super::fast::prefilter(&mut vec![overlap.clone()]), 0);
+        assert_eq!(refresh_fast_test_byte(data.wrapping_add(150)), 1);
+        assert_eq!(refresh_fast_test_byte(data.wrapping_add(400)), 0);
+        shadow.update_as(overlap.1, overlap.2 - overlap.1, named);
+        assert_eq!(refresh_fast_test_byte(data.wrapping_add(400)), 2);
+        crate::watch::ask_once_end();
+
+        // Two stores in different 4 KiB parts of the same watch page. A
+        // partial refresh must leave the second store for its overlapping span.
+        let right = (shadow.clone(), start + 200, start + 9000);
+        refresh_fast_test_write(start + 250, 3);
+        refresh_fast_test_write(start + 8192, 4);
+        crate::watch::ask_once(&ranges);
+        assert_eq!(super::fast::prefilter(&mut vec![left.clone()]), 0);
+        shadow.update_as(left.1, left.2 - left.1, named);
+        assert_eq!(super::fast::prefilter(&mut vec![right.clone()]), 0);
+        shadow.update_as(right.1, right.2 - right.1, named);
+        crate::watch::ask_once_end();
+        assert_eq!(refresh_fast_test_byte(data.wrapping_add(250)), 3);
+        assert_eq!(refresh_fast_test_byte(data.wrapping_add(8192)), 4);
+    }
+
+    #[test]
+    fn submit_refresh_fast_floor_is_per_copy_and_invalidated_with_copy_notes() {
+        let _one = crate::watch::lock_standing_asking();
+        let start = title(3 * PAGE, false);
+        let (primed, _) = refresh_fast_test_copy(start, PAGE);
+        let (overlap, overlap_data) = refresh_fast_test_copy(start, PAGE);
+        let (other, _) = refresh_fast_test_copy(start + PAGE, PAGE);
+        let (uncopied, _) = refresh_fast_test_copy(start + 2 * PAGE, PAGE);
+        let full = |shadow: &Arc<Shadow>, from| (shadow.clone(), from, from + PAGE);
+        refresh_fast_test_write(start, 7);
+        crate::watch::ask_once(&[(start, start + 3 * PAGE)]);
+        primed.update(start, PAGE);
+        other.update(start + PAGE, PAGE);
+        let mut spans = vec![
+            full(&primed, start),
+            full(&overlap, start),
+            full(&other, start + PAGE),
+            full(&uncopied, start + 2 * PAGE),
+        ];
+        let skipped = refresh_fast_test_skips();
+        assert_eq!(super::fast::prefilter(&mut spans), skipped * 2);
+        if skipped > 0 {
+            assert!(Arc::ptr_eq(&spans[0].0, &overlap));
+            assert!(Arc::ptr_eq(&spans[1].0, &uncopied));
+        }
+        overlap.update(start, PAGE);
+        assert_eq!(refresh_fast_test_byte(overlap_data), 7);
+
+        primed.invalidate_copied_piece(0);
+        assert_eq!(super::fast::prefilter(&mut vec![full(&primed, start)]), 0);
         crate::watch::ask_once_end();
     }
 

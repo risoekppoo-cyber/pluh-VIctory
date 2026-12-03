@@ -63,6 +63,40 @@ pub(crate) fn on() -> bool {
     asked_for!("VICTORY_FRONT_FAST")
 }
 
+/// Keep a byte-range copy floor and prune proven-clean spans before claiming.
+/// Fixed for the process so writes and invalidations always maintain the floor.
+pub(crate) fn refresh_shortcuts() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SUBMIT_REFRESH_FAST").is_some_and(|v| v == "1"))
+}
+
+/// Retain spans in order. Truncate only after releasing the journal, since
+/// dropping the last reference to a shadow may take other locks.
+pub(super) fn prefilter(spans: &mut Vec<Span>) -> usize {
+    if spans.is_empty() {
+        return 0;
+    }
+    let started = super::submit_split_on().then(std::time::Instant::now);
+    let original = spans.len();
+    let mut keep = 0;
+    {
+        let journal = crate::watch::journal_read();
+        for i in 0..original {
+            let (shadow, from, to) = &spans[i];
+            if !shadow.refresh_floor_clean(*from, *to, &journal) {
+                spans.swap(keep, i);
+                keep += 1;
+            }
+        }
+    }
+    spans.truncate(keep);
+    let skipped = original - keep;
+    if let Some(t) = started {
+        add_refresh_split([original as u64, skipped as u64, t.elapsed().as_nanos() as u64, 0, 0, 0, 0, 0, 0]);
+    }
+    skipped
+}
+
 /// The claims a front pass made: how many, and how many of them were long
 /// items (one each, first).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,8 +137,9 @@ pub(super) fn at_once_with(
         });
         return Claims { claims: items, long: 0 };
     }
+    let shortcuts = refresh_shortcuts();
     let fast_prep = crate::watch::fast_prep();
-    let long_min = if fast_prep { LONG_FAST_PREP } else { LONG };
+    let long_min = if fast_prep && !shortcuts { LONG_FAST_PREP } else { LONG };
     let threads = crate::shadow::helpers() + 1;
     let (plan, estimate) = if by_cost {
         let started = std::time::Instant::now();
@@ -124,9 +159,11 @@ pub(super) fn at_once_with(
         let plan = Plan::by_cost(&estimate.costs, threads);
         (plan, Some((estimate, started.elapsed().as_nanos() as u64)))
     } else {
+        // A texture that looked cheap can still wait for its staging lock, do a
+        // watch query, or read/detile. Keep it out of the short buffer claims.
         let weights = due
             .iter()
-            .map(|t| if t.likely_read() { t.read_len().max(1) as u64 } else { 0 })
+            .map(|t| if shortcuts || t.likely_read() { t.read_len().max(1) as u64 } else { 0 })
             .chain(spans.iter().map(|(_, from, to)| span_weight_min(*from, *to, long_min)));
         (Plan::new(weights, threads), None)
     };
@@ -247,6 +284,9 @@ pub(super) fn at_once_with(
                     let (us, read) = t.refresh_quiet();
                     tally.preparing[2] += us;
                     tally.preparing[3] += read as u64;
+                    if shortcuts && split {
+                        tally.texture(us, read);
+                    }
                     read
                 });
                 note(ti, c);
@@ -260,6 +300,7 @@ pub(super) fn at_once_with(
         published(estimate, samples.as_deref());
         return claims;
     }
+    let texture_split = shortcuts && super::submit_split_on();
     let sampling = samples.clone();
     run(plan, move |idx, tally| {
         let started = sampling.is_some().then(std::time::Instant::now);
@@ -268,6 +309,9 @@ pub(super) fn at_once_with(
                 let (us, read) = t.refresh_quiet();
                 tally.preparing[2] += us;
                 tally.preparing[3] += read as u64;
+                if texture_split {
+                    tally.texture(us, read);
+                }
                 read
             });
             if let (Some(s), Some(t)) = (&sampling, started) {
@@ -356,9 +400,17 @@ pub(super) struct Tally {
     pub(super) dropped: u64,
     /// To `PREPARING`'s four.
     pub(super) preparing: [u64; 4],
+    /// Number and microseconds of textures checked, by whether they read.
+    textures: [(u64, u64); 2],
 }
 
 impl Tally {
+    fn texture(&mut self, us: u64, read: usize) {
+        let (items, elapsed) = &mut self.textures[usize::from(read > 0)];
+        *items += 1;
+        *elapsed += us;
+    }
+
     fn add(&self) {
         if self.dropped > 0 {
             FLUSHES[2].fetch_add(self.dropped, Ordering::Relaxed);
@@ -367,6 +419,10 @@ impl Tally {
             if n > 0 {
                 slot.fetch_add(n, Ordering::Relaxed);
             }
+        }
+        let [(no_read, no_read_us), (read, read_us)] = self.textures;
+        if no_read + read > 0 {
+            add_refresh_split([0, 0, 0, 0, 0, no_read, read, no_read_us, read_us]);
         }
     }
 }
@@ -488,6 +544,36 @@ pub(super) fn ask_ahead(fast: bool, spans: &[Span]) {
 /// time in them and waiting at their join (ns), and the askings ahead that
 /// returned before their filter (the switch on, the one asking standing).
 static COUNT: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+// Prefilter inputs, skips, and ns; direct-page queries and ns; texture items
+// without and with a read and their respective us. Compare existing refresh
+// wall and clean/update/tex CPU counters between matched runs for time saved.
+static REFRESH_SPLIT: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+
+fn add_refresh_split(values: [u64; 9]) {
+    for (slot, n) in REFRESH_SPLIT.iter().zip(values) {
+        if n > 0 {
+            slot.fetch_add(n, Ordering::Relaxed);
+        }
+    }
+}
+
+pub(crate) fn note_direct_page(ns: u64) {
+    add_refresh_split([0, 0, 0, 1, ns, 0, 0, 0, 0]);
+}
+
+pub(super) fn refresh_split_line(frames: f64) {
+    if !refresh_shortcuts() {
+        return;
+    }
+    let n: [f64; 9] = std::array::from_fn(|i| REFRESH_SPLIT[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    tracing::info!(
+        "submit refresh fast per frame (VICTORY_SUBMIT_SPLIT=1): prefilter skipped {:.0}/{:.0} copies in {:.2} ms; \
+         direct-page queries {:.0} in {:.2} ms CPU; texture items {:.0} without a read ({:.2} ms CPU), \
+         {:.0} with a read ({:.2} ms CPU)",
+        n[1], n[0], n[2] / 1e6, n[3], n[4] / 1e6, n[5], n[7] / 1e3, n[6], n[8] / 1e3,
+    );
+}
 
 /// A front pass joined at once: `items` in `claims`, `took_ns` here, of
 /// them `waited_ns` waiting for the helpers.
