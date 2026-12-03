@@ -7,7 +7,7 @@ Whiplash runs an Xbox Series X|S title on Windows through D3D12 (Rust). Goal: Se
 ### Use these everytime in order to interact with the repo
 - Once per clone: `cargo xtask install-hooks` and `git config user.name "<handle>"`
 - Build: `cargo build --locked --profile diag -p victory --features diagnostics`
-- Run: `scripts\play.ps1 -Exe <game exe> -RayTracing`
+- Run: `scripts\Play-SeriesX-Fidelity.ps1 -GameExe <game exe>`
 
 - Checks; Cargo commands should be used
 

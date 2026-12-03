@@ -501,6 +501,6 @@ then P1's code, then P3's existing proposal. P4-P8 wait on evidence.
   5928-5968`; `host.rs:5722-5848, 7083, 8122-8158, 12262-12268, 13379-13426,
   13845-13900`; `pool.rs:739-801`; `access/census.rs`; `host/compare_batch.rs`;
   `residency.rs`; `tiles.rs`.
-- Measured numbers: `pluh-team/reports/10-coordinator-baseline.md`, sections 4
-  and 5.
+- Measured numbers: the coordinator baseline report (internal team notes, not
+  published in this repository), sections 4 and 5.
 

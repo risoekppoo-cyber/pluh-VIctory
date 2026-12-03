@@ -14,7 +14,7 @@ used the runtime's ambient-light fallback. Full BVH ray tracing is an
 experimental F1 setting.
 
 .EXAMPLE
-./Play-SeriesX-Fidelity.ps1 -GameExe 'D:\Games\title.exe' -DryRun
+./scripts/Play-SeriesX-Fidelity.ps1 -GameExe 'D:\Games\title.exe' -DryRun
 #>
 
 [CmdletBinding()]
@@ -47,11 +47,11 @@ param(
 $ErrorActionPreference = 'Stop'
 $Dlss = $Dlss.ToLowerInvariant()
 if (-not $RuntimeExe) {
-    $release = Join-Path $PSScriptRoot 'target\release\victory-pluh-runtime.exe'
+    $release = Join-Path $PSScriptRoot '..\target\release\victory-pluh-runtime.exe'
     $RuntimeExe = if (Test-Path -LiteralPath $release -PathType Leaf) {
         $release
     } else {
-        Join-Path $PSScriptRoot 'target\diag\victory-pluh-runtime.exe'
+        Join-Path $PSScriptRoot '..\target\diag\victory-pluh-runtime.exe'
     }
 }
 

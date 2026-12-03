@@ -1,2 +1,33 @@
+# Rust build output
 /target
 /target-*
+
+# Packaged launcher and runtime (launcher/build.ps1)
+/dist/
+
+# Binaries and build by-products. The asset policy forbids committing them.
+*.exe
+*.dll
+*.pdb
+*.obj
+*.lib
+*.exp
+*.ilk
+
+# Backups, logs and local captures
+*.bak
+*.orig
+*.rej
+*.log
+*.dmp
+
+# Python
+__pycache__/
+*.pyc
+
+# Editors and OS
+.vs/
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini

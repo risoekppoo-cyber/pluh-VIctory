@@ -10,13 +10,14 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 
-// (The translator's `emit/lower.rs` is ~667 KiB of source after Wave B.)
-const MAX_FILE_SIZE: usize = 768 * 1024;
+// (`victory-gpu/src/host.rs` is ~800 KiB of source, ~820 KiB with CRLF on a
+// Windows checkout; the translator's `emit/lower.rs` is ~700 KiB.)
+const MAX_FILE_SIZE: usize = 1024 * 1024;
 const MAX_ENCODED_RUN: usize = 512;
 
 const ALLOWED_EXTENSIONS: &[&str] = &[
     "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "hlsl", "hlsli", "ps1", "cmd", "sh",
-    "py",
+    "py", "cs", "cpp",
 ];
 const ALLOWED_NAMES: &[&str] = &[
     ".gitignore",
