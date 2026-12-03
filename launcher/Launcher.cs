@@ -15,9 +15,8 @@ internal sealed class Launcher : Form
     static readonly string Home = Path.Combine(Local, "VIctory-Pluh");
     static readonly string Settings = Path.Combine(Home, "launcher.xml");
     const string FidelityPreset = "Fidelity   /   1080p";
-    const string FidelityRuntime = "victory-pluh-runtime-fidelity";
     // From the RTX 5080 Series S exp30 profile, plus the two fidelity switches. JOIN_PARTS=8 /
-    // JOIN_LISTS=64 measured about +2.5 FPS with a lower p99; DLSS preset K cost nothing measurable.
+    // JOIN_LISTS=64 improved median FPS in two workload-matched runs. DLSS uses preset K.
     static readonly string[] FidelitySwitches = {
         "D3D12_DRED=light", "WINDOWS_BAR_MB=1024", "FRONT_FAST=1", "BAR_POOL_FIT=1",
         "NOTES_QUICK=1", "PLUH_COMPARE_BATCH=1", "RESIDENCY_POOL=1", "HEAP_SYNC_FAST=1",
@@ -164,7 +163,7 @@ internal sealed class Launcher : Form
 
     static bool OtherRuntime()
     {
-        foreach (string name in new[] { "victory-pluh-runtime", FidelityRuntime, "whiplash-nvidia", "victory" })
+        foreach (string name in new[] { "victory-pluh-runtime", "victory-pluh-runtime-fidelity", "whiplash-nvidia", "victory" })
         {
             var matches = Process.GetProcessesByName(name);
             foreach (var proc in matches) proc.Dispose();
@@ -181,8 +180,6 @@ internal sealed class Launcher : Form
             throw new IOException("Choose the game executable first.");
         bool fidelity = profile.Text == FidelityPreset;
         string runtime = Path.Combine(Root, "victory-pluh-runtime.exe");
-        string fidelityRuntime = Path.Combine(Root, FidelityRuntime + ".exe");
-        if (fidelity && File.Exists(fidelityRuntime)) runtime = fidelityRuntime;
         if (!File.Exists(runtime)) throw new IOException("Extract the launcher and runtime into the same folder.");
         string folder = sdk.Text.Trim().Trim('"');
         bool useDlss = folder.Length != 0;

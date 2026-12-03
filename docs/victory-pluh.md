@@ -12,7 +12,7 @@ game executable and the Streamline folder shown in the launcher.
 | Quality / 4K | Series X profile | Quality | |
 | RTX 5080 / 1080p | Series S profile | Performance | 768 MiB CPU-mapped VRAM windows, fast title-memory refresh |
 | RTX 5080 Extreme / 1080p | Series S profile | Performance | Experimental. Adds GPU hash batching and early UAV views |
-| Fidelity / 1080p | Series S profile | Quality | exp30 RTX 5080 tuning plus the reflection/decal shader recovery and DLSS camera-depth fix |
+| Fidelity / 1080p (default) | Series S profile | Quality, preset K | RTX 5080 tuning, reflection/decal shader recovery and the DLSS camera-depth fix |
 
 The FPS setting limits rendered frames. Frame generation starts off. The FPS
 cap and frame-generation controls apply to every preset. The first Fidelity
@@ -22,10 +22,8 @@ launch may need to rebuild shaders.
 VIctory saves and caches are reused. **Preload shaders** runs the existing shader
 preparation before play starts.
 
-The launcher looks for `victory-pluh-runtime.exe` next to itself. The Fidelity
-preset prefers `victory-pluh-runtime-fidelity.exe` when one is present and
-otherwise uses the same runtime, because the fidelity switches are part of
-this build.
+Every preset uses `victory-pluh-runtime.exe` beside the launcher. The Fidelity
+preset passes its renderer and performance switches to that runtime.
 
 ## Runtime changes and credits
 
@@ -132,3 +130,23 @@ thread.
 See the *VIctory-Pluh fidelity profile* section of the [README](../README.md) and
 `tools/compare_fidelity_runs.py` for the Series X 4K baseline (about 30–32
 rendered FPS in the hotel scene) and how to compare runs.
+
+The 1080p launcher preset keeps `VICTORY_JOIN_PARTS=8`, `VICTORY_JOIN_LISTS=64`
+and `VICTORY_DLSS_PRESET=k`. The join comparison on the RTX 5080 used Series S
+with DLSS Quality upscaling 1280×720 to 1920×1080 and frame generation off.
+Measurements use the draw-count range shared by each pair.
+
+| Run pair | 4 parts / 32 lists | 8 parts / 64 lists |
+| --- | ---: | ---: |
+| `p1-lo` and `p1-j1` | 39.90 FPS | 41.90 FPS |
+| `p1-lo` and `p1-j2` | 39.25 FPS | 42.85 FPS |
+
+Both candidates completed with no logged device errors. Per-frame p99 was
+mixed across the pairs. A separate run confirmed Streamline received DLSS
+preset K (ID 11).
+
+The submit refresh, write-watch, recording and scheduling experiments are
+available through the `VICTORY_…` switches documented in the source. The
+submit refresh and watch runs both completed, but one control stopped on
+device removal and the cleanest same-build pair had no overlapping steady
+draw-count range. The launcher leaves those experimental switches off.
