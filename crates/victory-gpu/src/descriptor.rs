@@ -123,11 +123,97 @@ pub(crate) struct Heap {
     /// descriptor records into it as bytes, without a descriptor API call.
     #[cfg(windows)]
     written: Option<crate::watch::Tracked>,
+    /// Per-slot bitset of slots whose host cleanup (`make_null` /
+    /// `note_buffer_inner`) has already been completed by `sync_heaps` or
+    /// `mirror` for a non-buffer or cleared record (`VICTORY_HEAP_SWEEP_V2=1`).
+    #[cfg(windows)]
+    sync_nonbuf: std::sync::OnceLock<Vec<std::sync::atomic::AtomicU64>>,
+}
+
+/// (`VICTORY_HEAP_SWEEP_V2=1`, default OFF) Enables lock-free `RAW`/`PLACED`
+/// view decode, exact `sync_nonbuf` filtering of cleared/non-buffer changed
+/// slots in `heap_buffer_pass`, epoch-gated stale-check skipping during
+/// `part_slots` scan, and direct `ShadowSpanIndex` refresh emission.
+pub(crate) fn heap_sweep_v2() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_SWEEP_V2").is_some_and(|v| v == "1"))
 }
 
 pub(crate) fn heap<'a>(this: This) -> &'a Heap {
     // SAFETY: called from descriptor heap methods only.
     unsafe { &*this.cast::<Heap>() }
+}
+
+/// The synchronized heap fields shared by descriptor workers.
+#[cfg(windows)]
+struct MirrorTracking<'a> {
+    sync_nonbuf: &'a std::sync::OnceLock<Vec<std::sync::atomic::AtomicU64>>,
+    count: u32,
+}
+
+#[cfg(windows)]
+impl MirrorTracking<'_> {
+    fn sync_nonbuf_bits(&self) -> &[std::sync::atomic::AtomicU64] {
+        self.sync_nonbuf.get_or_init(|| {
+            let mut bits = Vec::new();
+            bits.resize_with((self.count as usize).div_ceil(64), Default::default);
+            bits
+        })
+    }
+
+    #[inline]
+    fn set_sync_nonbuf(&self, index: u32) {
+        if let Some(word) = self.sync_nonbuf_bits().get(index as usize / 64) {
+            let bit = 1u64 << (index % 64);
+            if word.load(std::sync::atomic::Ordering::Relaxed) & bit == 0 {
+                word.fetch_or(bit, std::sync::atomic::Ordering::Release);
+            }
+        }
+    }
+
+    #[inline]
+    fn clear_sync_nonbuf(&self, index: u32) {
+        if let Some(bits) = self.sync_nonbuf.get()
+            && let Some(word) = bits.get(index as usize / 64)
+        {
+            let bit = 1u64 << (index % 64);
+            if word.load(std::sync::atomic::Ordering::Relaxed) & bit != 0 {
+                word.fetch_and(!bit, std::sync::atomic::Ordering::Release);
+            }
+        }
+    }
+
+    /// Mirrors a non-draw slot write into `host` and, when
+    /// `VICTORY_HEAP_SWEEP_V2=1`, tracks whether `host` already removed the
+    /// slot from buffer tracking so `heap_buffer_pass` can skip redundant
+    /// `mirror_for_buffer_pass` calls on cleared / non-buffer changed slots.
+    fn mirror(&self, host: &host::HostHeap, index: u32, handle: u64) {
+        if !heap_sweep_v2() {
+            host.mirror(index, handle, false);
+            return;
+        }
+        let before_key = slot_record_key(handle).unwrap_or(0);
+        let had_shown = !host.shows_none(index);
+        match host.mirror(index, handle, false) {
+            Some(view) if view.is_buffer_srv_uav() => {
+                self.clear_sync_nonbuf(index);
+            }
+            Some(_) => {
+                self.set_sync_nonbuf(index);
+                if slot_record_key(handle).unwrap_or(0) != before_key {
+                    self.clear_sync_nonbuf(index);
+                }
+            }
+            None => {
+                if had_shown && host.shows_none(index) {
+                    self.set_sync_nonbuf(index);
+                    if slot_record_key(handle).unwrap_or(0) != before_key {
+                        self.clear_sync_nonbuf(index);
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl Heap {
@@ -156,11 +242,41 @@ impl Heap {
                 let step = u64::from(increment(self.desc.kind)?);
                 let h = host::HostHeap::new(self.samplers(), self.desc.count)?;
                 for i in pending.drain(..) {
-                    h.mirror(i, self.start + u64::from(i) * step, false);
+                    self.mirror_tracked(&h, i, self.start + u64::from(i) * step);
                 }
                 Some(h)
             })
             .as_ref()
+    }
+
+    /// The `(start, step, count)` layout of this heap for hoisted slot
+    /// address calculations without repeating `increment` per slot.
+    #[cfg(windows)]
+    #[inline]
+    pub(crate) fn layout(&self) -> Option<(u64, u64, u32)> {
+        Some((self.start, u64::from(increment(self.desc.kind)?), self.desc.count))
+    }
+
+    /// Whether `sync_heaps` / `mirror` already ran `HostHeap` cleanup
+    /// (`note_buffer_inner` / `make_null`) for slot `index` as a non-buffer
+    /// or cleared record (`VICTORY_HEAP_SWEEP_V2=1`).
+    #[cfg(windows)]
+    #[inline]
+    pub(crate) fn is_sync_nonbuf(&self, index: u32) -> bool {
+        self.sync_nonbuf
+            .get()
+            .and_then(|bits| bits.get(index as usize / 64))
+            .is_some_and(|w| w.load(std::sync::atomic::Ordering::Acquire) & (1u64 << (index % 64)) != 0)
+    }
+
+    #[cfg(windows)]
+    fn mirror_tracked(&self, host: &host::HostHeap, index: u32, handle: u64) {
+        self.mirror_tracking().mirror(host, index, handle);
+    }
+
+    #[cfg(windows)]
+    fn mirror_tracking(&self) -> MirrorTracking<'_> {
+        MirrorTracking { sync_nonbuf: &self.sync_nonbuf, count: self.desc.count }
     }
 
     /// The handle of descriptor `index` of this heap.
@@ -215,7 +331,7 @@ fn mirror(handle: u64) {
         Some(host) => {
             drop(pending);
             if let Some(host) = host {
-                host.mirror(index, handle, false);
+                heap.mirror_tracked(host, index, handle);
             }
         }
     }
@@ -530,6 +646,7 @@ pub(crate) fn sync_heaps() {
         let step = u64::from(step);
         // Capped host heaps have no counterparts for the title slots reserved
         // for per-draw tables; raw writes there must not be mirrored.
+        let mirror = heap.mirror_tracking();
         let mirrored_count = heap.desc.count.min(host.count());
         // The records of some frames ago that no draw read through a table
         // since: a shader may pick them by index.
@@ -544,7 +661,7 @@ pub(crate) fn sync_heaps() {
                     if host.copied_tabled(index, frame) {
                         of_tables.fetch_add(1, Relaxed);
                     } else {
-                        host.mirror(index, start + u64::from(index) * step, false);
+                        mirror.mirror(host, index, start + u64::from(index) * step);
                     }
                 }
             } else {
@@ -553,7 +670,7 @@ pub(crate) fn sync_heaps() {
                         if host.copied_tabled(index, frame) {
                             of_tables.fetch_add(1, Relaxed);
                         } else {
-                            host.mirror(index, start + u64::from(index) * step, false);
+                            mirror.mirror(host, index, start + u64::from(index) * step);
                         }
                     }
                 });
@@ -725,12 +842,12 @@ pub(crate) fn sync_heaps() {
         let phase = crate::timeline::span("the heaps' records: made");
         if fast_sync && make.len() <= records_a_job {
             for &index in &make {
-                host.mirror(index, start + u64::from(index) * step, false);
+                mirror.mirror(host, index, start + u64::from(index) * step);
             }
         } else if !make.is_empty() {
             crate::land::each_view(true, make.len().div_ceil(records_a_job), &|n| {
                 for &index in make.chunks(records_a_job).nth(n).unwrap_or_default() {
-                    host.mirror(index, start + u64::from(index) * step, false);
+                    mirror.mirror(host, index, start + u64::from(index) * step);
                 }
             });
         }
@@ -1235,6 +1352,19 @@ impl View {
             View::Sampler(_) | View::ConsoleSampler(_) => false,
         }
     }
+
+    /// Whether `self` is a buffer SRV or UAV tracked by `HostHeap::buffers`
+    /// and refreshed by `heap_buffer_pass` (matches `host::view_elements`).
+    #[inline]
+    pub(crate) fn is_buffer_srv_uav(&self) -> bool {
+        const BUFFER: u32 = 1;
+        match self {
+            View::Shader(_, Some(d)) if d[1] == BUFFER => true,
+            View::Unordered(_, _, Some(d)) if d[1] == BUFFER => true,
+            View::Placed(_, resource, _) if resource[0] == BUFFER => true,
+            _ => false,
+        }
+    }
 }
 
 /// Every distinct view in use; a descriptor holds a tag, an index into it
@@ -1569,10 +1699,66 @@ fn buffer_words(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> Opti
     Some(kind_words(RAW, payload))
 }
 
+/// Append-only lock-free mirror of `VIEWS.buffer_shapes` (at most 64 entries).
+static LOCKFREE_BUFFER_SHAPES: [std::sync::OnceLock<Shape>; BUFFER_SHAPES] =
+    [const { std::sync::OnceLock::new() }; BUFFER_SHAPES];
+
+/// Chunked append-only lock-free mirror of `VIEWS.shapes`.
+const SHAPE_CHUNK_SHIFT: usize = 10;
+const SHAPE_CHUNK_LEN: usize = 1 << SHAPE_CHUNK_SHIFT;
+const SHAPE_CHUNKS: usize = SHAPES >> SHAPE_CHUNK_SHIFT;
+static LOCKFREE_SHAPES: [std::sync::OnceLock<Box<[std::sync::OnceLock<Shape>; SHAPE_CHUNK_LEN]>>; SHAPE_CHUNKS] =
+    [const { std::sync::OnceLock::new() }; SHAPE_CHUNKS];
+
+#[inline]
+fn lockfree_store_buffer_shape(at: usize, shape: Shape) {
+    if let Some(slot) = LOCKFREE_BUFFER_SHAPES.get(at) {
+        let _ = slot.set(shape);
+    }
+}
+
+#[inline]
+fn lockfree_buffer_shape(at: usize) -> Option<Shape> {
+    LOCKFREE_BUFFER_SHAPES.get(at)?.get().copied()
+}
+
+fn lockfree_store_shape(at: usize, shape: Shape) {
+    let chunk_idx = at >> SHAPE_CHUNK_SHIFT;
+    let slot_idx = at & (SHAPE_CHUNK_LEN - 1);
+    if let Some(chunk_cell) = LOCKFREE_SHAPES.get(chunk_idx) {
+        let chunk = chunk_cell.get_or_init(|| {
+            let v: Vec<std::sync::OnceLock<Shape>> =
+                (0..SHAPE_CHUNK_LEN).map(|_| std::sync::OnceLock::new()).collect();
+            v.into_boxed_slice().try_into().ok().expect("shape chunk len")
+        });
+        let _ = chunk[slot_idx].set(shape);
+    }
+}
+
+#[inline]
+fn lockfree_shape(at: usize) -> Option<Shape> {
+    let chunk_idx = at >> SHAPE_CHUNK_SHIFT;
+    let slot_idx = at & (SHAPE_CHUNK_LEN - 1);
+    LOCKFREE_SHAPES.get(chunk_idx)?.get()?[slot_idx].get().copied()
+}
+
+#[inline]
+fn placed_from_shape((unordered, resource, rest): Shape, address: u64) -> View {
+    let mut desc = [0u32; 16];
+    desc[..10].copy_from_slice(&rest[..10]);
+    (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+    desc[12..].copy_from_slice(&rest[10..]);
+    View::Placed(unordered, resource, desc)
+}
+
 fn intern_buffer_shape(table: &std::sync::RwLock<Views>, shape: Shape) -> Option<usize> {
+    let is_global = std::ptr::eq(table, &VIEWS);
     {
         let views = table.read().unwrap_or_else(|e| e.into_inner());
         if let Some(at) = views.buffer_shapes.iter().position(|s| *s == shape) {
+            if is_global {
+                lockfree_store_buffer_shape(at, shape);
+            }
             return Some(at);
         }
         // The table only grows. A full-table miss cannot become a hit.
@@ -1582,11 +1768,18 @@ fn intern_buffer_shape(table: &std::sync::RwLock<Views>, shape: Shape) -> Option
     }
     let mut views = table.write().unwrap_or_else(|e| e.into_inner());
     if let Some(at) = views.buffer_shapes.iter().position(|s| *s == shape) {
+        if is_global {
+            lockfree_store_buffer_shape(at, shape);
+        }
         return Some(at);
     }
     (views.buffer_shapes.len() < BUFFER_SHAPES).then(|| {
+        let at = views.buffer_shapes.len();
         views.buffer_shapes.push(shape);
-        views.buffer_shapes.len() - 1
+        if is_global {
+            lockfree_store_buffer_shape(at, shape);
+        }
+        at
     })
 }
 
@@ -1596,7 +1789,11 @@ fn raw_of(i: u32, generation: u32) -> Option<View> {
     let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
     let count = (payload >> PLACED_ADDRESS_BITS) as u32 & ((1 << BUFFER_COUNT_BITS) - 1);
     let at = (payload >> (PLACED_ADDRESS_BITS + BUFFER_COUNT_BITS)) as usize;
-    let (_, mut resource, rest) = *views_read().buffer_shapes.get(at)?;
+    let (_, mut resource, rest) = if heap_sweep_v2() {
+        lockfree_buffer_shape(at).or_else(|| views_read().buffer_shapes.get(at).copied())?
+    } else {
+        *views_read().buffer_shapes.get(at)?
+    };
     let mut desc = [0u32; 16];
     desc[..10].copy_from_slice(&rest[..10]);
     desc[12..].copy_from_slice(&rest[10..]);
@@ -1643,12 +1840,8 @@ impl Views {
     fn placed_of(&self, i: u32, generation: u32) -> Option<View> {
         let payload = payload(i, generation);
         let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
-        let &(unordered, resource, rest) = self.shapes.get((payload >> PLACED_ADDRESS_BITS) as usize)?;
-        let mut desc = [0u32; 16];
-        desc[..10].copy_from_slice(&rest[..10]);
-        (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
-        desc[12..].copy_from_slice(&rest[10..]);
-        Some(View::Placed(unordered, resource, desc))
+        let shape = *self.shapes.get((payload >> PLACED_ADDRESS_BITS) as usize)?;
+        Some(placed_from_shape(shape, address))
     }
 
     /// The record words of `view` as a table entry, if it has one.
@@ -1746,7 +1939,12 @@ fn words_for(view: View) -> [u32; 2] {
                 if address >> PLACED_ADDRESS_BITS == 0 {
                     // Nearly every placed view has a shape seen before.
                     let known = views_read().known_shape(&shape);
-                    let shape = known.or_else(|| views_write().shape(shape));
+                    let shape = known.or_else(|| {
+                        let mut views = views_write();
+                        let at = views.shape(shape)?;
+                        lockfree_store_shape(at as usize, shape);
+                        Some(at)
+                    });
                     if let Some(shape) = shape {
                         NAMED_WHOLE[1].fetch_add(1, Relaxed);
                         return placed_words(shape, address);
@@ -2137,6 +2335,72 @@ pub(crate) fn inline_constant(i: u32, generation: u32) -> Option<(u64, u32)> {
     }
 }
 
+/// Lock-free classification of a packed descriptor record key
+/// `(generation << 32) | i` (`VICTORY_HEAP_SWEEP_V2=1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KeyBufferKind {
+    /// Definitely a buffer SRV/UAV (`RAW` inline or `PLACED` with `resource[0] == 1`).
+    Buffer,
+    /// Definitely NOT a buffer SRV/UAV (`CONSTANT`, `PLACED` texture, or invalid).
+    NonBuffer,
+    /// Table entry (`kind == 0`); inspect via [`with_table_entry_check`].
+    TableEntry,
+}
+
+/// Classifies packed record key `(generation << 32) | i` without taking
+/// `VIEWS.read()` for `RAW`, `CONSTANT`, or cached `PLACED` shapes.
+#[inline]
+pub(crate) fn key_buffer_kind(key: u64) -> KeyBufferKind {
+    let i = key as u32;
+    let generation = (key >> 32) as u32;
+    match generation >> KIND_SHIFT {
+        0 => KeyBufferKind::TableEntry,
+        CONSTANT => KeyBufferKind::NonBuffer,
+        RAW => KeyBufferKind::Buffer,
+        PLACED => {
+            let shape_id = (payload(i, generation) >> PLACED_ADDRESS_BITS) as usize;
+            let shape = lockfree_shape(shape_id).or_else(|| views_read().shapes.get(shape_id).copied());
+            match shape {
+                Some((_, resource, _)) if resource[0] == 1 => KeyBufferKind::Buffer,
+                _ => KeyBufferKind::NonBuffer,
+            }
+        }
+        _ => KeyBufferKind::NonBuffer,
+    }
+}
+
+/// Zero-clone classification of a `kind == 0` table entry under `VIEWS.read()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TableEntryState {
+    Dead,
+    LiveBuffer,
+    LiveNonBuffer,
+}
+
+/// Runs `f` while holding a single `VIEWS.read()` lock, classifying `kind == 0`
+/// packed descriptor keys without cloning `View` (`VICTORY_HEAP_SWEEP_V2=1`).
+pub(crate) fn with_table_entry_check<R>(f: impl FnOnce(&dyn Fn(u64) -> TableEntryState) -> R) -> R {
+    let views = views_read();
+    let check = |key: u64| -> TableEntryState {
+        let i = key as u32;
+        let generation = (key >> 32) as u32;
+        if generation >> KIND_SHIFT != 0 {
+            return TableEntryState::Dead;
+        }
+        match views.list.get(i as usize) {
+            Some((view, cur)) if *cur == generation => {
+                if view.is_buffer_srv_uav() {
+                    TableEntryState::LiveBuffer
+                } else {
+                    TableEntryState::LiveNonBuffer
+                }
+            }
+            _ => TableEntryState::Dead,
+        }
+    };
+    f(&check)
+}
+
 /// The view the record words `i` and `generation` name: the one they hold
 /// whole, or the view of entry `i` if `generation` is still its own.
 fn view_at(i: u32, generation: u32) -> Option<View> {
@@ -2147,7 +2411,17 @@ fn view_at(i: u32, generation: u32) -> Option<View> {
             (*current == generation).then(|| view.clone())
         }
         CONSTANT => Some(constant_of(i, generation)),
-        PLACED => views_read().placed_of(i, generation),
+        PLACED => {
+            if heap_sweep_v2() {
+                let p = payload(i, generation);
+                let address = p & ((1 << PLACED_ADDRESS_BITS) - 1);
+                let shape_id = (p >> PLACED_ADDRESS_BITS) as usize;
+                if let Some(shape) = lockfree_shape(shape_id) {
+                    return Some(placed_from_shape(shape, address));
+                }
+            }
+            views_read().placed_of(i, generation)
+        }
         RAW => raw_of(i, generation),
         _ => None,
     }
@@ -2396,6 +2670,8 @@ pub(crate) extern "system" fn create_heap(
         written: (placed && visible)
             .then(|| crate::watch::track(start as usize, size as usize, true))
             .flatten(),
+        #[cfg(windows)]
+        sync_nonbuf: std::sync::OnceLock::new(),
     });
     #[cfg(windows)]
     if visible {

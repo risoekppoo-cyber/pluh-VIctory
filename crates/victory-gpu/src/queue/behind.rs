@@ -311,16 +311,21 @@ impl<W: Work> Lane<W> {
                             }
                             break;
                         }
-                        let kind = if split {
+                        let early = crate::host::relay_wake_early();
+                        let kind = if split || early {
                             state.items.front().map_or(0, |e| e.what.wait_kind())
                         } else {
                             0
                         };
+                        // CPU writes may have no wake notification. Lists, fences,
+                        // and presents normally wake this lane directly.
+                        let wait_for = match (early, kind) {
+                            (true, 5) => Duration::from_micros(250),
+                            (true, _) => Duration::from_millis(5),
+                            (false, _) => Duration::from_millis(1),
+                        };
                         let t = split.then(Instant::now);
-                        // It stands at something the CPU may write without
-                        // a call of ours.
-                        let (back, out) =
-                            self.work.wait_timeout(state, Duration::from_millis(1)).unwrap_or_else(|e| e.into_inner());
+                        let (back, out) = self.work.wait_timeout(state, wait_for).unwrap_or_else(|e| e.into_inner());
                         state = back;
                         if let Some(t) = t {
                             let ns = t.elapsed().as_nanos() as u64;

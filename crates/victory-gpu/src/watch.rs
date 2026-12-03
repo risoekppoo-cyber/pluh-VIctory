@@ -428,10 +428,15 @@ impl Notes {
     /// (`write`) or reading. Taken in order: whoever waits for a part holds
     /// only lower ones, so no two holders wait for each other.
     fn hold(&self, shards: u64, write: bool) -> Held<'_> {
+        let inline = shards.is_power_of_two() && crate::asked_for!("VICTORY_JOURNAL_INLINE_GUARD");
+        self.hold_impl(shards, write, inline)
+    }
+
+    fn hold_impl(&self, shards: u64, write: bool, inline: bool) -> Held<'_> {
         let mut held = Held {
             shards,
-            read: Vec::new(),
-            write: Vec::new(),
+            read: ShardGuards::new(inline),
+            write: ShardGuards::new(inline),
             max_write: &self.max_write,
             super_max: &self.super_max,
         };
@@ -522,11 +527,54 @@ pub(crate) fn fast_prep() -> bool {
     crate::asked_for!("VICTORY_FAST_PREP")
 }
 
+/// The common single-shard hold needs no allocation. Multi-shard holds
+/// retain the same guards in the same acquisition order.
+enum ShardGuards<G> {
+    One(Option<G>),
+    Many(Vec<G>),
+}
+
+impl<G> ShardGuards<G> {
+    fn new(inline: bool) -> Self {
+        if inline { Self::One(None) } else { Self::Many(Vec::new()) }
+    }
+
+    fn push(&mut self, guard: G) {
+        match self {
+            Self::One(slot) => {
+                debug_assert!(slot.is_none());
+                *slot = Some(guard);
+            }
+            Self::Many(guards) => guards.push(guard),
+        }
+    }
+}
+
+impl<G> std::ops::Deref for ShardGuards<G> {
+    type Target = [G];
+
+    fn deref(&self) -> &[G] {
+        match self {
+            Self::One(slot) => slot.as_slice(),
+            Self::Many(guards) => guards,
+        }
+    }
+}
+
+impl<G> std::ops::DerefMut for ShardGuards<G> {
+    fn deref_mut(&mut self) -> &mut [G] {
+        match self {
+            Self::One(slot) => slot.as_mut_slice(),
+            Self::Many(guards) => guards,
+        }
+    }
+}
+
 /// Parts of [`Notes`] held ([`Notes::hold`]).
 struct Held<'a> {
     shards: u64,
-    read: Vec<std::sync::RwLockReadGuard<'a, Shard>>,
-    write: Vec<std::sync::RwLockWriteGuard<'a, Shard>>,
+    read: ShardGuards<std::sync::RwLockReadGuard<'a, Shard>>,
+    write: ShardGuards<std::sync::RwLockWriteGuard<'a, Shard>>,
     max_write: &'a [std::sync::atomic::AtomicU64; SHARDS],
     super_max: &'a [std::sync::atomic::AtomicU64; SUPER_BUCKETS],
 }
@@ -565,7 +613,7 @@ impl Held<'_> {
         if first >= last {
             return removed;
         }
-        for s in &mut self.write {
+        for s in self.write.iter_mut() {
             if !s.written.is_empty() {
                 let stale: Vec<(usize, u64)> = s.written.range(first..last).map(|(&p, &w)| (p, w)).collect();
                 for (page, at) in stale {
@@ -6278,6 +6326,27 @@ pub(crate) fn lock_standing_asking() -> std::sync::MutexGuard<'static, ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn performance_inline_journal_guard_preserves_notes_and_lock_lifetime() {
+        let notes = Notes::new();
+        let page = 0x7400;
+        let mask = 1u64 << shard_of(page);
+        for (inline, now) in [(false, 2), (true, 4)] {
+            {
+                let mut held = notes.hold_impl(mask, true, inline);
+                assert!(notes.shards[shard_of(page)].try_read().is_err());
+                assert_eq!(held.note(page, WHOLE, now), if inline { 2 } else { 0 });
+                assert_eq!(held.range(page, page + 1), [(page, now)]);
+            }
+            {
+                let held = notes.hold_impl(mask, false, inline);
+                assert!(notes.shards[shard_of(page)].try_write().is_err());
+                assert_eq!(held.range(page, page + 1), [(page, now)]);
+            }
+            assert!(notes.shards[shard_of(page)].try_write().is_ok());
+        }
+    }
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
     };

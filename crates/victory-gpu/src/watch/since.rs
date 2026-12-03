@@ -77,11 +77,31 @@ pub(crate) struct Answer {
     pub(crate) named: Option<Vec<(usize, u64)>>,
 }
 
+/// For short ranges in one shard, read its address-ordered journal directly.
+/// The global index may otherwise visit many unrelated writes before giving
+/// up and reading the same shard. Full and comparison answers keep their
+/// current path.
+fn local_range(first: usize, last: usize, since: u64, all: bool) -> bool {
+    !all && since > 0 && last > first && last - first <= 8
+        && (first >> super::SHARD_SHIFT) == ((last - 1) >> super::SHARD_SHIFT)
+}
+
+fn local_answer(shard: &super::Shard, first: usize, last: usize, now: u64, since: u64) -> Answer {
+    let named = shard.written.range(first..last)
+        .filter_map(|(&page, &asking)| (asking > since).then_some((page, asking)))
+        .collect();
+    Answer { now, all: None, named: Some(named) }
+}
+
 /// [`Answer`]'s lists of `[first, last)` from journal `j`: the named ones
 /// if `since` is not 0, every page if `all` or if the named could not be had.
 pub(super) fn answer(j: &super::Journal, first: usize, last: usize, now: u64, since: u64, all: bool) -> Answer {
     if !all && since > 0 && crate::host::submit_fast() && j.notes.super_all_at_or_below(first, last, since) {
         return Answer { now, all: None, named: Some(Vec::new()) };
+    }
+    if local_range(first, last, since, all) && crate::asked_for!("VICTORY_JOURNAL_LOCAL_NAMED") {
+        let shard = j.notes.read(super::shard_of(first));
+        return local_answer(&shard, first, last, now, since);
     }
     let named = if since > 0 {
         j.by_asking.read().unwrap_or_else(|e| e.into_inner()).since(first, last, since)
@@ -105,6 +125,9 @@ pub(super) fn answer_held(
     if !all && since > 0 && crate::host::submit_fast() && j.notes.super_all_at_or_below(first, last, since) {
         return Answer { now, all: None, named: Some(Vec::new()) };
     }
+    if local_range(first, last, since, all) && crate::asked_for!("VICTORY_JOURNAL_LOCAL_NAMED") {
+        return local_answer(held.shard(first), first, last, now, since);
+    }
     let named = if since > 0 {
         j.by_asking.read().unwrap_or_else(|e| e.into_inner()).since(first, last, since)
     } else {
@@ -118,6 +141,32 @@ pub(super) fn answer_held(
 mod tests {
     use super::BySince;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn performance_local_answer_is_the_same_journal_snapshot() {
+        use super::super::{SHARD_SHIFT, Shard};
+        let mut shard = Shard::new();
+        let mut by = BySince::new();
+        for (page, before, at) in [(1, None, 2), (3, None, 6), (3, Some(6), 10), (6, None, 7), (8, None, 9)] {
+            shard.written.insert(page, at);
+            by.moved(page, before, at);
+        }
+        for first in 0..9 {
+            for last in first + 1..=first + 8 {
+                for since in 1..11 {
+                    let direct = super::local_answer(&shard, first, last, 11, since);
+                    assert_eq!(direct.now, 11);
+                    assert!(direct.all.is_none());
+                    assert_eq!(direct.named, by.since(first, last, since));
+                }
+            }
+        }
+        let boundary = 1 << SHARD_SHIFT;
+        assert!(!super::local_range(boundary - 2, boundary + 1, 4, false));
+        assert!(super::local_range(boundary - 2, boundary, 4, false));
+        assert!(!super::local_range(1, 2, 4, true));
+        assert!(!super::local_range(1, 2, 0, false));
+    }
 
     /// Kept beside a `written` map as `note` keeps it, the index answers as
     /// a look through `written` does, and gives up past its bound.

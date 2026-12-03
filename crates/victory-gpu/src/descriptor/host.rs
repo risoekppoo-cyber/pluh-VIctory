@@ -3558,6 +3558,29 @@ impl HostHeap {
     /// a moment ago is shown after the draw's list ([`show_after`]; the draw
     /// reads the table's dynamic slots).
     pub(crate) fn mirror_after(&self, list: &crate::host::HostList, index: u32, handle: u64) {
+        if list_views_keep_fast() && crate::host::thin_fast() && quick_mirror() && index < self.count {
+            // SAFETY: `handle` is a descriptor slot in title memory.
+            let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+            let key = u64::from(generation) << 32 | u64::from(i);
+            // Keep the ordinary path for a null descriptor: a texture that
+            // had no backing in an earlier attempt may have backing now.
+            if tag == VIEW_TAG
+                && key != 0
+                && self.quick_key(index) == key
+                && self.slot_state.get(index as usize).is_some_and(|state| state.load(Ordering::Relaxed) & SLOT_HAS_KEPT != 0)
+            {
+                let filler_matches = if generation >> super::KIND_SHIFT == super::PLACED {
+                    // SAFETY: placed texture slots hold their filler in word four.
+                    let live = unsafe { (handle as *const u32).add(3).read_unaligned() };
+                    self.texture_filler.get(index as usize).is_some_and(|slot| slot.load(Ordering::Acquire) == live)
+                } else {
+                    true
+                };
+                if filler_matches {
+                    return;
+                }
+            }
+        }
         if show_after()
             && !crate::texture::BAKING.get()
             && index < self.count
@@ -4456,6 +4479,61 @@ impl HostHeap {
                 std::cell::RefCell::new(BatchScratch::default());
         }
 
+        let emit_null = |s: &mut BatchScratch,
+                         last_dst: &mut Option<u32>,
+                         last_twin_dst: &mut Option<u32>,
+                         index: u32,
+                         view: Option<&View>| {
+            let kind = view.map_or(NULL_SRV_2D, null_for_kind);
+            let template = if kind == NULL_SRV_2D { null_2d } else { null_template(kind) };
+            if self.slot_null_kind(index) != kind {
+                if let Some(src) = template {
+                    #[cfg(feature = "diagnostics")]
+                    if let Some(written) = self.written.get(index as usize) {
+                        written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    if *last_dst == Some(index.wrapping_sub(1)) {
+                        *s.dst_sizes.last_mut().unwrap() += 1;
+                    } else {
+                        s.dst_starts.push(self.cpu(index));
+                        s.dst_sizes.push(1);
+                    }
+                    *last_dst = Some(index);
+                    s.src_starts.push(src);
+                    self.set_slot_null_kind(index, kind);
+                } else if let Some(view) = view {
+                    self.put_null_for(index, view);
+                } else {
+                    self.put_null_view(index);
+                }
+            }
+            self.write_stride(index, 0);
+            if let Some(made_twin) = self.twins.get(index as usize)
+                && made_twin.load(std::sync::atomic::Ordering::Relaxed)
+                && made_twin.swap(false, std::sync::atomic::Ordering::Relaxed)
+            {
+                let twin_index = self.raw + index;
+                if let Some(src) = null_buf {
+                    #[cfg(feature = "diagnostics")]
+                    if let Some(written) = self.written.get(twin_index as usize) {
+                        written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    if *last_twin_dst == Some(twin_index.wrapping_sub(1)) {
+                        *s.twin_dst_sizes.last_mut().unwrap() += 1;
+                    } else {
+                        s.twin_dst_starts.push(self.cpu(twin_index));
+                        s.twin_dst_sizes.push(1);
+                    }
+                    *last_twin_dst = Some(twin_index);
+                    s.twin_src_starts.push(src);
+                } else {
+                    null_buffer_view(self.at(twin_index));
+                    self.put(twin_index);
+                }
+            }
+            self.keep(index, None);
+        };
+
         BATCH_SCRATCH.with(|scratch| {
             let mut s = scratch.borrow_mut();
             s.dst_starts.clear();
@@ -4489,6 +4567,14 @@ impl HostHeap {
                 let loose_epoch = crate::host::loose_overlap_epoch();
                 let buf_views_epoch = super::views_forgotten_epoch();
                 let keep_lv = list_views_keep();
+                let fast_keep = keep_lv && list_views_keep_fast();
+                let cache_entries = if fast_keep {
+                    KEEP_VIEW_INDICES
+                } else if crate::asked_for!("VICTORY_LIST_VIEW_INDEX_CACHE") {
+                    RECENT_VIEW_INDICES
+                } else {
+                    0
+                };
                 let shared_lv = list_views_shared();
                 let thin_split = crate::draw::thin_split_on();
                 let (mut lv_hits, mut lv_misses) = (0u64, 0u64);
@@ -4538,50 +4624,7 @@ impl HostHeap {
                     let index = first + k as u32;
                     if words[0] != super::VIEW_TAG {
                         let ts = thin_split.then(std::time::Instant::now);
-                        if self.slot_null_kind(index) != NULL_SRV_2D {
-                            if let Some(src) = null_2d {
-                                #[cfg(feature = "diagnostics")]
-                                if let Some(written) = self.written.get(index as usize) {
-                                    written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
-                                }
-                                if last_dst == Some(index.wrapping_sub(1)) {
-                                    *s.dst_sizes.last_mut().unwrap() += 1;
-                                } else {
-                                    s.dst_starts.push(self.cpu(index));
-                                    s.dst_sizes.push(1);
-                                }
-                                last_dst = Some(index);
-                                s.src_starts.push(src);
-                                self.set_slot_null_kind(index, NULL_SRV_2D);
-                            } else {
-                                self.put_null_view(index);
-                            }
-                        }
-                        self.write_stride(index, 0);
-                        if let Some(made_twin) = self.twins.get(index as usize)
-                            && made_twin.load(std::sync::atomic::Ordering::Relaxed)
-                            && made_twin.swap(false, std::sync::atomic::Ordering::Relaxed)
-                        {
-                            let twin_index = self.raw + index;
-                            if let Some(src) = null_buf {
-                                #[cfg(feature = "diagnostics")]
-                                if let Some(written) = self.written.get(twin_index as usize) {
-                                    written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
-                                }
-                                if last_twin_dst == Some(twin_index.wrapping_sub(1)) {
-                                    *s.twin_dst_sizes.last_mut().unwrap() += 1;
-                                } else {
-                                    s.twin_dst_starts.push(self.cpu(twin_index));
-                                    s.twin_dst_sizes.push(1);
-                                }
-                                last_twin_dst = Some(twin_index);
-                                s.twin_src_starts.push(src);
-                            } else {
-                                null_buffer_view(self.at(twin_index));
-                                self.put(twin_index);
-                            }
-                        }
-                        self.keep(index, None);
+                        emit_null(&mut s, &mut last_dst, &mut last_twin_dst, index, None);
                         out[k] = BatchSlot::Null;
                         if let Some(t) = ts {
                             t_null += t.elapsed().as_nanos() as u64;
@@ -4597,7 +4640,7 @@ impl HostHeap {
                     }
                     let twins = self.twins.get(index as usize).is_some();
                     let t_slot = thin_split.then(std::time::Instant::now);
-                    let entry_idx = match views.made.get(&words).copied() {
+                    let entry_idx = match views.made.lookup(words, cache_entries) {
                         Some(idx) => {
                             if let Some(t) = t_slot {
                                 lv_hits += 1;
@@ -4651,6 +4694,10 @@ impl HostHeap {
                                         t_m_view += t.elapsed().as_nanos() as u64;
                                         c_m_null += 1;
                                     }
+                                    if fast_keep {
+                                        emit_null(&mut s, &mut last_dst, &mut last_twin_dst, index, None);
+                                        out[k] = BatchSlot::Null;
+                                    }
                                     continue;
                                 };
                                 if let Some(t) = tm0 {
@@ -4676,6 +4723,10 @@ impl HostHeap {
                                     if let Some(t) = tm1 {
                                         t_m_make += t.elapsed().as_nanos() as u64;
                                         c_m_null += 1;
+                                    }
+                                    if fast_keep && !is_texture_view(&view) {
+                                        emit_null(&mut s, &mut last_dst, &mut last_twin_dst, index, Some(&view));
+                                        out[k] = BatchSlot::Null;
                                     }
                                     continue;
                                 };
@@ -4748,7 +4799,16 @@ impl HostHeap {
                     if keep_lv {
                         let need_reval = {
                             let e = &mut views.entries[entry_idx as usize];
-                            let shadow_stale = e.buf_copy.as_ref().is_some_and(|(s, _, _)| s.is_stale());
+                            let shadow_stale = if fast_keep && e.entry_copies_epoch == copies_epoch {
+                                // Copy invalidation advances the epoch after publishing staleness.
+                                false
+                            } else {
+                                let stale = e.buf_copy.as_ref().is_some_and(|(s, _, _)| s.is_stale());
+                                if fast_keep && !stale && e.buf_copy.is_some() {
+                                    e.entry_copies_epoch = copies_epoch;
+                                }
+                                stale
+                            };
                             if !e.listed.texture
                                 && !shadow_stale
                                 && e.entry_buf_views_epoch != buf_views_epoch
@@ -6087,7 +6147,8 @@ impl HostHeap {
                 views.constants.clear();
             }
             let twins = self.twins.get(index as usize).is_some();
-            let entry_idx = match views.made.get(&words).copied() {
+            let cache_entries = if list_views_keep() && list_views_keep_fast() { KEEP_VIEW_INDICES } else { 0 };
+            let entry_idx = match views.made.lookup(words, cache_entries) {
                 Some(idx) => idx,
                 None => {
                     let view = super::view_at(words[1], words[2])?;
@@ -11829,6 +11890,14 @@ pub(crate) fn list_views_keep() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_LIST_VIEWS_KEEP").is_some_and(|v| v == "1"))
 }
 
+/// Experiments for the persistent-list descriptor path (`VICTORY_LIST_VIEWS_KEEP_FAST=1`).
+/// For batches with LIST_VIEWS_KEEP, this adds a larger recent-index cache,
+/// batches failed lookups to null, and skips per-hit stale checks until the
+/// copy epoch changes. It also enables an already-mirrored fast path.
+fn list_views_keep_fast() -> bool {
+    crate::asked_for!("VICTORY_LIST_VIEWS_KEEP_FAST")
+}
+
 /// (`VICTORY_LIST_BATCH_FAST=1`, default off) Optimizes `make_listed_batch`,
 /// `ListViews`, `make_twinned`, and dynamic descriptor-slot emission (packed
 /// `u64` keys + 512-entry L1 direct-mapped cache, hot/cold `ListView` split,
@@ -12659,6 +12728,104 @@ impl FastListViews {
     }
 }
 
+const RECENT_VIEW_INDICES: usize = 256;
+const KEEP_VIEW_INDICES: usize = 2048;
+
+type ViewIndices = std::collections::HashMap<[u32; 3], u32, std::hash::BuildHasherDefault<crate::host::AddressHash>>;
+type RecentViewIndex = Option<([u32; 3], u32)>;
+
+/// Recent keys help find the index only. Entries still go through the normal
+/// descriptor validation and resource lifetime handling.
+#[derive(Default)]
+struct ListedIndices {
+    all: ViewIndices,
+    recent: Option<Box<[RecentViewIndex]>>,
+}
+
+impl ListedIndices {
+    fn recent_slot(words: [u32; 3], capacity: usize) -> usize {
+        if capacity == KEEP_VIEW_INDICES {
+            let mixed = words[1].wrapping_mul(0x9e37_79b9) ^ words[2].wrapping_mul(0x85eb_ca6b);
+            return mixed as usize & (KEEP_VIEW_INDICES - 1);
+        }
+        let mixed = (words[1] ^ words[2].rotate_left(13)).wrapping_mul(0x9e37_79b1);
+        (mixed >> (32 - RECENT_VIEW_INDICES.ilog2())) as usize
+    }
+
+    fn get(&self, words: &[u32; 3]) -> Option<&u32> {
+        self.all.get(words)
+    }
+
+    fn lookup(&mut self, words: [u32; 3], capacity: usize) -> Option<u32> {
+        if capacity == 0 {
+            return self.all.get(&words).copied();
+        }
+        // Diagnostics can switch experiments between passes.
+        if self.recent.as_ref().is_none_or(|recent| recent.len() != capacity) {
+            self.recent = Some(vec![None; capacity].into_boxed_slice());
+        }
+        let recent = self.recent.as_mut().unwrap();
+        let slot = &mut recent[Self::recent_slot(words, capacity)];
+        if let Some((key, index)) = *slot
+            && key == words
+        {
+            return Some(index);
+        }
+        let index = *self.all.get(&words)?;
+        *slot = Some((words, index));
+        Some(index)
+    }
+
+    fn insert(&mut self, words: [u32; 3], index: u32) {
+        self.all.insert(words, index);
+        if let Some(recent) = &mut self.recent {
+            let at = Self::recent_slot(words, recent.len());
+            recent[at] = Some((words, index));
+        }
+    }
+
+    fn remove(&mut self, words: &[u32; 3]) {
+        self.all.remove(words);
+        if let Some(recent) = &mut self.recent {
+            let at = Self::recent_slot(*words, recent.len());
+            let slot = &mut recent[at];
+            if slot.is_some_and(|(key, _)| key == *words) {
+                *slot = None;
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.all.clear();
+        if let Some(recent) = &mut self.recent {
+            recent.fill(None);
+        }
+    }
+}
+
+#[test]
+fn performance_recent_view_indices_follow_replacement_and_removal() {
+    let mut index = ListedIndices::default();
+    let first = [super::VIEW_TAG, 0xff00, 3];
+    let collision = [super::VIEW_TAG ^ 1, first[1], first[2]];
+    for capacity in [RECENT_VIEW_INDICES, KEEP_VIEW_INDICES] {
+        assert_eq!(ListedIndices::recent_slot(first, capacity), ListedIndices::recent_slot(collision, capacity));
+        assert_eq!(index.lookup(first, capacity), None);
+        index.insert(first, 2);
+        assert_eq!(index.lookup(first, capacity), Some(2));
+        index.insert(collision, 7);
+        assert_eq!(index.lookup(collision, capacity), Some(7));
+        index.remove(&first);
+        assert_eq!(index.lookup(collision, capacity), Some(7));
+        assert_eq!(index.lookup(first, capacity), None);
+        index.insert(first, 9);
+        assert_eq!(index.lookup(first, 0), Some(9));
+        assert_eq!(index.lookup(first, capacity), Some(9));
+        index.clear();
+        assert_eq!(index.lookup(first, capacity), None);
+    }
+}
+
 struct ListViews {
     recording: u64,
     frame: u64,
@@ -12670,7 +12837,7 @@ struct ListViews {
     step: usize,
     start: usize,
     using_fast: bool,
-    made: std::collections::HashMap<[u32; 3], u32, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    made: ListedIndices,
     entries: Vec<ListView>,
     constants: std::collections::HashMap<[u32; 3], (u64, u32), std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     fast: FastListViews,

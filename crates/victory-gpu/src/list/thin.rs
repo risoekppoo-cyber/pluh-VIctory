@@ -164,7 +164,12 @@ fn schedule(ready: &Mutex<Ready>, recording: &Arc<Recording>, words: Vec<u64>) -
         !std::mem::replace(&mut inner.scheduled, true)
     };
     if schedule {
-        held(ready).fifo.push_back(recording.clone());
+        let mut ready = held(ready);
+        if recording.priority.load(Acquire) {
+            ready.fifo.push_front(recording.clone());
+        } else {
+            ready.fifo.push_back(recording.clone());
+        }
     }
     schedule
 }
@@ -415,6 +420,8 @@ pub(crate) struct Recording {
     done: AtomicBool,
     moved: Condvar,
     abandoned: AtomicBool,
+    /// An already-submitted recording may move up in the FIFO with THIN_PRIO.
+    priority: AtomicBool,
 }
 
 #[derive(Default)]
@@ -438,6 +445,7 @@ impl Recording {
             done: AtomicBool::new(false),
             moved: Condvar::new(),
             abandoned: AtomicBool::new(false),
+            priority: AtomicBool::new(false),
         }
     }
 
@@ -583,10 +591,29 @@ fn start() {
     tracing::info!(threads, "list calls are written down and translated by threads of ours (VICTORY_THIN=1)");
 }
 
+/// With THIN_PRIO, move submitted recordings ahead of unsubmitted work.
+/// HEAD_FIRST can still select an older lane head ahead of this FIFO order.
+fn prioritize_ready(ready: &mut Ready, recordings: &[Arc<Recording>]) {
+    for recording in recordings {
+        recording.priority.store(true, Release);
+    }
+    for recording in recordings.iter().rev() {
+        if recording.done() {
+            continue;
+        }
+        if let Some(at) = ready.fifo.iter().position(|item| Arc::ptr_eq(item, recording))
+            && at > 0
+            && let Some(item) = ready.fifo.remove(at)
+        {
+            ready.fifo.push_front(item);
+        }
+    }
+}
+
 /// The recordings of submitted lists, in order (one that was not begun is left
 /// out).
 pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
-    lists
+    let recordings: Arc<[Arc<Recording>]> = lists
         .iter()
         .filter(|l| !l.is_null())
         .filter_map(|&l| {
@@ -596,7 +623,11 @@ pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
             front.submitted = true;
             front.recording.clone()
         })
-        .collect()
+        .collect();
+    if crate::host::thin_prio() && !recordings.is_empty() {
+        prioritize_ready(&mut held(&READY), &recordings);
+    }
+    recordings
 }
 
 /// For the frame-rate line.
@@ -1280,6 +1311,31 @@ const MINE: [(usize, *const ()); 53] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thin_prio_hoists_submitted_recordings_without_overriding_the_lane_head() {
+        let oldest = Arc::new(Recording::new(0));
+        let submitted_first = Arc::new(Recording::new(0));
+        let submitted_second = Arc::new(Recording::new(0));
+        let finished = Arc::new(Recording::new(0));
+        finished.done.store(true, Release);
+
+        let mut ready = Ready::new();
+        ready.fifo.extend([oldest.clone(), submitted_second.clone(), finished.clone(), submitted_first.clone()]);
+        prioritize_ready(&mut ready, &[submitted_first.clone(), finished.clone(), submitted_second.clone()]);
+        assert!(submitted_first.priority.load(Acquire));
+        assert!(submitted_second.priority.load(Acquire));
+        assert!(!oldest.priority.load(Acquire));
+        assert!(Arc::ptr_eq(&ready.fifo[0], &submitted_first));
+        assert!(Arc::ptr_eq(&ready.fifo[1], &submitted_second));
+        assert!(Arc::ptr_eq(&ready.fifo[3], &finished));
+
+        ready.hint = hint_of(0, std::slice::from_ref(&oldest));
+        let (recording, took) = ready.take(true).unwrap();
+        assert!(Arc::ptr_eq(&recording, &oldest));
+        assert_eq!(took, Took::HintedAhead);
+        assert!(Arc::ptr_eq(&ready.take(false).unwrap().0, &submitted_first));
+    }
 
     /// Every method of the tables that records is written down too: what is
     /// left in both tables alike records nothing.
