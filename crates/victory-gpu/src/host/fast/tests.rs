@@ -3,7 +3,7 @@
 //! them. Device-free: host copies of plain write-watched memory
 //! (`Shadow::unbacked`).
 
-use super::{BLOCK, Claims, LONG, Plan, Span, at_once, block_for, on, run, trace};
+use super::{BLOCK, Claims, LONG, Plan, Span, at_once, at_once_with, block_for, on, run, trace};
 use crate::shadow::Shadow;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -199,4 +199,96 @@ fn the_plan_puts_long_items_first() {
     assert_eq!(block_for(6455, 9), BLOCK, "a world pass: blocks of 64");
     assert_eq!(block_for(100, 9), 1, "a small pass: one at a time, every thread busy");
     assert_eq!(block_for(0, 9), 1);
+}
+
+/// `VICTORY_FRONT_COST_PLAN`: every item in exactly one claim, those at or
+/// above the budget alone and first (longest first, ties in their order),
+/// the rest packed in that order up to the budget and `BLOCK`.
+#[test]
+fn by_cost_claims_every_item_once_within_its_limits() {
+    assert_eq!(Plan::by_cost(&[], 4).claims(), 0, "no items, no claims");
+    for threads in [1usize, 4, 9] {
+        for n in [1usize, 2, 63, 64, 65, 1000] {
+            let costs: Vec<u64> = (0..n).map(|i| [500u64, 1_000, 3_000, 40_000, 2_000_000][(i * 7) % 5]).collect();
+            let plan = Plan::by_cost(&costs, threads);
+            let sum: u64 = costs.iter().sum();
+            let budget = sum.div_ceil(8 * threads as u64).clamp(8_000, 64_000);
+            let mut seen = vec![0u32; n];
+            for c in 0..plan.claims() {
+                let claim = plan.claim(c);
+                assert!(!claim.is_empty() && claim.len() <= BLOCK, "{n} items: claim {c} of {}", claim.len());
+                let cost: u64 = claim.iter().map(|&i| costs[i]).sum();
+                assert!(claim.len() == 1 || cost <= budget, "{n} items: claim {c} costs {cost} over {budget}");
+                if c < plan.long {
+                    assert_eq!(claim.len(), 1);
+                    assert!(costs[claim[0]] >= budget);
+                }
+                for &i in claim {
+                    seen[i] += 1;
+                }
+            }
+            assert!(seen.iter().all(|&s| s == 1), "{n} items on {threads}: each once");
+            // Longest first; equal ones in their order.
+            assert!(plan.order.windows(2).all(|w| costs[w[0]] > costs[w[1]] || costs[w[0]] == costs[w[1]] && w[0] < w[1]));
+        }
+    }
+    let plan = Plan::by_cost(&[9_000_000], 4);
+    assert_eq!((plan.claims(), plan.long, plan.claim(0)), (1, 1, &[0usize][..]), "one item over the budget");
+}
+
+/// What `threads` take to run `plan` claiming the next claim when free (in
+/// virtual time: an item takes its cost).
+fn makespan(plan: &Plan, costs: &[u64], threads: usize) -> u64 {
+    let mut free = vec![0u64; threads];
+    for c in 0..plan.claims() {
+        let at = free.iter_mut().min().expect("a thread");
+        *at += plan.claim(c).iter().map(|&i| costs[i]).sum::<u64>();
+    }
+    free.into_iter().max().unwrap_or(0)
+}
+
+/// A short copy that takes long (its check walks pages), last in a pass of
+/// cheap checks: by length it is claimed last and its thread finishes late;
+/// by cost it is claimed first.
+#[test]
+fn by_cost_claims_an_expensive_short_item_first() {
+    let threads = 9;
+    let mut costs = vec![1_500u64; 2_000];
+    costs.push(600_000);
+    let by_length = Plan::new(costs.iter().map(|_| 0), threads);
+    let by_cost = Plan::by_cost(&costs, threads);
+    assert_eq!(by_cost.claim(0), &[2_000]);
+    let (a, b) = (makespan(&by_length, &costs, threads), makespan(&by_cost, &costs, threads));
+    assert!(b < a, "by cost {b} ns, by length {a} ns");
+    assert!(b <= costs.iter().sum::<u64>() / threads as u64 + 64_000, "by cost within a claim of even: {b}");
+}
+
+/// By cost: every item once, and the copies as the pass off leaves them,
+/// over passes that sample and passes that do not.
+#[test]
+fn by_cost_leaves_the_copies_as_off_does() {
+    let sets: Vec<Vec<_>> = (0..2).map(|_| (0..300).map(|i| copy(LEN, (i % 251) as u8)).collect()).collect();
+    let spans = |set: &Vec<(usize, usize, Span)>| set.iter().map(|m| m.2.clone()).collect::<Vec<Span>>();
+    for round in 0..10 {
+        for (set, by_cost) in sets.iter().zip([false, true]) {
+            for (i, (title, ..)) in set.iter().enumerate().filter(|(i, _)| i % 7 == round % 7) {
+                put(title + (i % 13) * 4096, 4096, 0xEE ^ round as u8);
+            }
+            let list = spans(set);
+            if by_cost {
+                let keys: Vec<usize> = list.iter().map(key).collect();
+                trace::watch(&keys);
+                at_once_with(true, true, list.clone(), Vec::new(), true);
+                let seen = trace::take(&keys);
+                assert_eq!(seen.len(), list.len(), "round {round}: every item ran once");
+            } else {
+                at_once(false, list, Vec::new(), true);
+            }
+        }
+    }
+    for (i, (off, on)) in sets[0].iter().zip(&sets[1]).enumerate() {
+        let (a, b) = (bytes(off.1, LEN), bytes(on.1, LEN));
+        assert_eq!(a, bytes(off.0, LEN), "off: copy {i} holds its title's bytes");
+        assert!(a == b, "copy {i}: by cost as off");
+    }
 }

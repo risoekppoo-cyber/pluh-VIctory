@@ -75,6 +75,17 @@ pub(super) struct Claims {
 /// the textures `due` and the copies' `spans` (a copy checked for nothing
 /// new in its item if `many`), and returns when all are done.
 pub(super) fn at_once(fast: bool, spans: Vec<Span>, due: Vec<Arc<crate::texture::Staging>>, many: bool) -> Claims {
+    at_once_with(fast, fast && cost::on(), spans, due, many)
+}
+
+/// [`at_once`], claimed by cost ([`cost`]) if `by_cost` (with `fast` only).
+pub(super) fn at_once_with(
+    fast: bool,
+    by_cost: bool,
+    spans: Vec<Span>,
+    due: Vec<Arc<crate::texture::Staging>>,
+    many: bool,
+) -> Claims {
     let items = spans.len() + due.len();
     if !fast {
         // Today's pass, as it was.
@@ -94,19 +105,52 @@ pub(super) fn at_once(fast: bool, spans: Vec<Span>, due: Vec<Arc<crate::texture:
     }
     let fast_prep = crate::watch::fast_prep();
     let long_min = if fast_prep { LONG_FAST_PREP } else { LONG };
-    let weights = due
-        .iter()
-        .map(|t| if t.likely_read() { t.read_len().max(1) as u64 } else { 0 })
-        .chain(spans.iter().map(|(_, from, to)| span_weight_min(*from, *to, long_min)));
-    let plan = Plan::new(weights, crate::shadow::helpers() + 1);
+    let threads = crate::shadow::helpers() + 1;
+    let (plan, estimate) = if by_cost {
+        let started = std::time::Instant::now();
+        let batched = cfg!(not(feature = "diagnostics")) && fast_prep && many;
+        let mut keys = Vec::with_capacity(items);
+        let mut seeds = Vec::with_capacity(items);
+        for t in &due {
+            let (likely, len) = (t.likely_read(), t.read_len());
+            keys.push(cost::Key::texture(Arc::as_ptr(t) as usize, len, likely));
+            seeds.push(cost::seed_texture(len, likely));
+        }
+        for (shadow, from, to) in &spans {
+            keys.push(cost::Key::copy(shadow.id(), *from, *to, many, batched));
+            seeds.push(cost::seed_copy(to.saturating_sub(*from)));
+        }
+        let estimate = cost::estimate(keys, seeds);
+        let plan = Plan::by_cost(&estimate.costs, threads);
+        (plan, Some((estimate, started.elapsed().as_nanos() as u64)))
+    } else {
+        let weights = due
+            .iter()
+            .map(|t| if t.likely_read() { t.read_len().max(1) as u64 } else { 0 })
+            .chain(spans.iter().map(|(_, from, to)| span_weight_min(*from, *to, long_min)));
+        (Plan::new(weights, threads), None)
+    };
+    // (A sampled pass: what each item took, by its place.)
+    let samples: Option<Arc<Vec<AtomicU64>>> = estimate
+        .as_ref()
+        .filter(|(e, _)| e.sampled)
+        .map(|_| Arc::new((0..items).map(|_| AtomicU64::new(0)).collect()));
     let claims = Claims { claims: plan.claims(), long: plan.long };
     let textures = due.len();
     #[cfg(not(feature = "diagnostics"))]
     if fast_prep && many {
         let split = super::submit_split_on();
+        let sampling = samples.clone();
         run_batched(plan, move |claim, tally| {
             use crate::shadow::NothingNewPrep;
             let t0 = split.then(std::time::Instant::now);
+            // Sampled passes only: a clock, and what an item took added to its place.
+            let clock = || sampling.is_some().then(std::time::Instant::now);
+            let note = |idx: usize, since: Option<std::time::Instant>| {
+                if let (Some(s), Some(t)) = (&sampling, since) {
+                    s[idx].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                }
+            };
             let mut floor_checks = [(0usize, 0usize, 0usize, 0u64); BLOCK];
             let mut n_floor = 0usize;
             let mut fallbacks = [0usize; BLOCK];
@@ -123,7 +167,10 @@ pub(super) fn at_once(fast: bool, spans: Vec<Span>, due: Vec<Arc<crate::texture:
                     continue;
                 };
                 let (shadow, from, to) = &spans[si];
-                match shadow.nothing_new_prep(*from, *to - *from) {
+                let c = clock();
+                let prep = shadow.nothing_new_prep(*from, *to - *from);
+                note(idx, c);
+                match prep {
                     NothingNewPrep::Clean => tally.dropped += 1,
                     NothingNewPrep::Dirty => {
                         updates[n_update] = si;
@@ -140,6 +187,7 @@ pub(super) fn at_once(fast: bool, spans: Vec<Span>, due: Vec<Arc<crate::texture:
                 }
             }
             if n_floor > 0 {
+                let c = clock();
                 let j = crate::watch::journal_read();
                 for &(si, from, to, floor) in &floor_checks[..n_floor] {
                     match crate::watch::nothing_new_floor_status(&j, from, to, floor) {
@@ -154,10 +202,21 @@ pub(super) fn at_once(fast: bool, spans: Vec<Span>, due: Vec<Arc<crate::texture:
                         }
                     }
                 }
+                // The floor checks' time (with the journal's lock), shared
+                // equally among them.
+                if let (Some(s), Some(c)) = (&sampling, c) {
+                    let each = c.elapsed().as_nanos() as u64 / n_floor as u64;
+                    for &(si, ..) in &floor_checks[..n_floor] {
+                        s[si + textures].fetch_add(each, Ordering::Relaxed);
+                    }
+                }
             }
             for &si in &fallbacks[..n_fallback] {
                 let (shadow, from, to) = &spans[si];
-                if shadow.nothing_new(*from, *to - *from) {
+                let c = clock();
+                let nothing_new = shadow.nothing_new(*from, *to - *from);
+                note(si + textures, c);
+                if nothing_new {
                     tally.dropped += 1;
                 } else {
                     updates[n_update] = si;
@@ -170,7 +229,9 @@ pub(super) fn at_once(fast: bool, spans: Vec<Span>, due: Vec<Arc<crate::texture:
             });
             for &si in &updates[..n_update] {
                 let (shadow, from, to) = &spans[si];
+                let c = clock();
                 let (us, copied) = update_quiet(shadow, *from, *to);
+                note(si + textures, c);
                 tally.preparing[0] += us;
                 tally.preparing[1] += copied as u64;
             }
@@ -181,12 +242,14 @@ pub(super) fn at_once(fast: bool, spans: Vec<Span>, due: Vec<Arc<crate::texture:
                 std::time::Instant::now()
             });
             for &ti in &tex_items[..n_tex] {
+                let c = clock();
                 texture_item(&due[ti], |t| {
                     let (us, read) = t.refresh_quiet();
                     tally.preparing[2] += us;
                     tally.preparing[3] += read as u64;
                     read
                 });
+                note(ti, c);
             }
             if let Some(t) = t2
                 && n_tex > 0
@@ -194,16 +257,22 @@ pub(super) fn at_once(fast: bool, spans: Vec<Span>, due: Vec<Arc<crate::texture:
                 super::CARD_SUB_SPLIT[10].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
             }
         });
+        published(estimate, samples.as_deref());
         return claims;
     }
-    run(plan, move |i, tally| {
-        let Some(i) = i.checked_sub(textures) else {
-            texture_item(&due[i], |t| {
+    let sampling = samples.clone();
+    run(plan, move |idx, tally| {
+        let started = sampling.is_some().then(std::time::Instant::now);
+        let Some(i) = idx.checked_sub(textures) else {
+            texture_item(&due[idx], |t| {
                 let (us, read) = t.refresh_quiet();
                 tally.preparing[2] += us;
                 tally.preparing[3] += read as u64;
                 read
             });
+            if let (Some(s), Some(t)) = (&sampling, started) {
+                s[idx].store(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
             return;
         };
         #[cfg(test)]
@@ -216,8 +285,25 @@ pub(super) fn at_once(fast: bool, spans: Vec<Span>, due: Vec<Arc<crate::texture:
             tally.preparing[0] += us;
             tally.preparing[1] += copied as u64;
         });
+        if let (Some(s), Some(t)) = (&sampling, started) {
+            s[idx].store(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
     });
+    published(estimate, samples.as_deref());
     claims
+}
+
+/// After the join of a pass planned by cost: its samples folded into the
+/// history, and the pass counted.
+fn published(estimate: Option<(cost::Estimate, u64)>, samples: Option<&Vec<AtomicU64>>) {
+    let Some((estimate, plan_ns)) = estimate else {
+        return;
+    };
+    let started = std::time::Instant::now();
+    if let Some(samples) = samples {
+        cost::publish(&estimate, samples);
+    }
+    cost::count(&estimate, plan_ns, started.elapsed().as_nanos() as u64);
 }
 
 /// A copy's item: checked for nothing new first if `many` (then
@@ -295,6 +381,9 @@ pub(super) struct Plan {
     pub(super) long: usize,
     /// The rest, this many a claim at most.
     pub(super) block: usize,
+    /// (By cost) where each claim ends in `order`, instead of `long` and
+    /// `block`.
+    pub(super) ends: Option<Vec<usize>>,
 }
 
 impl Plan {
@@ -319,16 +408,30 @@ impl Plan {
         let n = long.len();
         let mut order = long;
         order.extend(rest);
-        Plan { order, long: n, block: block.max(1) }
+        Plan { order, long: n, block: block.max(1), ends: None }
+    }
+
+    /// For items estimated to take `costs` (ns), claimed by `threads`
+    /// ([`cost::plan`]).
+    pub(super) fn by_cost(costs: &[u64], threads: usize) -> Plan {
+        let (order, long, ends) = cost::plan(costs, threads);
+        Plan { order, long, block: BLOCK, ends: Some(ends) }
     }
 
     /// How many claims take all the items.
     pub(super) fn claims(&self) -> usize {
+        if let Some(ends) = &self.ends {
+            return ends.len();
+        }
         self.long + (self.order.len() - self.long).div_ceil(self.block)
     }
 
     /// The items of claim `c` (under [`Plan::claims`]).
     pub(super) fn claim(&self, c: usize) -> &[usize] {
+        if let Some(ends) = &self.ends {
+            let from = if c == 0 { 0 } else { ends[c - 1] };
+            return &self.order[from..ends[c]];
+        }
         if c < self.long {
             return &self.order[c..c + 1];
         }
@@ -410,6 +513,7 @@ pub(super) fn line(frames: f64) {
     if n[0] + n[7] == 0 {
         return;
     }
+    cost::line(frames);
     let per = |i: usize| n[i] as f64 / frames;
     let ms = |i: usize| n[i] as f64 / 1e6 / frames;
     tracing::info!(
@@ -462,6 +566,9 @@ pub(super) mod trace {
 /// Diagnostics builds: the items by kind, counted and timed.
 #[cfg(feature = "diagnostics")]
 pub(crate) mod items;
+
+/// `VICTORY_FRONT_COST_PLAN=1`: the claims by what the items took before.
+pub(crate) mod cost;
 
 #[cfg(test)]
 mod tests;
