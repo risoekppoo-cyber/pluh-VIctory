@@ -16,13 +16,14 @@ internal sealed class Launcher : Form
     static readonly string Settings = Path.Combine(Home, "launcher.xml");
     const string FidelityPreset = "Fidelity   /   1080p";
     const string FidelityRuntime = "victory-pluh-runtime-fidelity";
-    // From the RTX 5080 Series S exp30 profile, plus the two fidelity switches.
+    // From the RTX 5080 Series S exp30 profile, plus the two fidelity switches. JOIN_PARTS=8 /
+    // JOIN_LISTS=64 measured about +2.5 FPS with a lower p99; DLSS preset K cost nothing measurable.
     static readonly string[] FidelitySwitches = {
         "D3D12_DRED=light", "WINDOWS_BAR_MB=1024", "FRONT_FAST=1", "BAR_POOL_FIT=1",
         "NOTES_QUICK=1", "PLUH_COMPARE_BATCH=1", "RESIDENCY_POOL=1", "HEAP_SYNC_FAST=1",
         "SUBMIT_FAST=1", "WC_NO_BACK=1", "WC_NO_BACK_MIN_KB=64", "REFRESH_NAMED=1",
         "FAST_PREP=1", "TABLE_MEMO=1", "TABLE_MEMO_SLOTS=1", "LIST_HOLD=1",
-        "HELPER_PRIORITY=1", "JOIN_PARTS=4", "JOIN_LISTS=32", "PLACED_ORDER=1",
+        "HELPER_PRIORITY=1", "JOIN_PARTS=8", "JOIN_LISTS=64", "DLSS_PRESET=k", "PLACED_ORDER=1",
         "PLACED_READS=1", "LATE_WAIT_LISTS=512", "SEND_BAR=1", "INDIRECT_BATCH=2",
         "SPLIT_DISPATCH=0", "WIDE_THREADS=5", "THIN_THREADS=4", "AHEAD_GAP_KB=512",
         "SYNC_JOIN=1", "ECL_JOIN=1", "ASYNC_SEND=1", "SUBMIT_FRAMES=2", "ASYNC_SWEEP=1",
