@@ -4977,6 +4977,8 @@ struct Deferred {
     constant_guest_writes: u64,
     /// Destination, source, bytes.
     copies: Vec<Step>,
+    /// Front refreshes gathered when this recording was closed.
+    closed_front: Option<(usize, std::sync::Arc<ListFront>)>,
     uploads: Vec<ID3D12Resource>,
     /// Power-of-two upload buffers returned to `UPLOAD_POOL` on list reset/drop.
     pooled_uploads: Vec<(ID3D12Resource, usize, u64, bool)>,
@@ -5082,6 +5084,7 @@ impl Deferred {
         self.constant_producers = Default::default();
         self.constant_guest_writes = 0;
         self.copies.clear();
+        self.closed_front = None;
         if self.copies.capacity() > 4096 {
             self.copies.shrink_to(1024);
         }
@@ -5136,6 +5139,7 @@ impl Deferred {
         }
         self.constant_guest_writes = 0;
         self.copies.clear();
+        self.closed_front = None;
         if self.copies.capacity() > 4096 {
             self.copies.shrink_to(1024);
         }
@@ -11154,6 +11158,11 @@ impl HostList {
                 RESET_CLOSE_SPLIT[6].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
             }
         }
+        if closed_front_enabled() && refresh_front() && !self.has_coming.load(Ordering::Acquire) {
+            let started = std::time::Instant::now();
+            self.deferred().seal_front(wide_textures());
+            CLOSED_FRONT[0].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
         ours.end();
         #[cfg(feature = "diagnostics")]
         if let Some((heap, back)) = self.stamps() {
@@ -11183,7 +11192,11 @@ impl HostList {
     /// place among the list's steps; they are there when the list is closed.
     pub(crate) fn refreshes_coming(&self, work: impl FnOnce() -> Vec<aside::Refresh> + Send + 'static) {
         self.take_coming();
-        let at = self.deferred().copies.len();
+        let at = {
+            let mut deferred = self.deferred();
+            deferred.closed_front = None;
+            deferred.copies.len()
+        };
         let coming = aside::begin(work);
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = Some((at, coming));
         self.has_coming.store(true, Ordering::Release);
@@ -11208,6 +11221,7 @@ impl HostList {
         self.has_coming.store(false, Ordering::Release);
         let found = coming.wait();
         let mut deferred = self.deferred();
+        deferred.closed_front = None;
         let at = at.min(deferred.copies.len());
         deferred
             .copies
@@ -13270,6 +13284,16 @@ fn submit_split_line(frames: f64) {
     );
     join::line(frames);
     fast::line(frames);
+    if closed_front_enabled() {
+        let [close_ns, hits, misses, join_ns] =
+            std::array::from_fn(|i| CLOSED_FRONT[i].swap(0, Ordering::Relaxed) as f64 / frames);
+        tracing::info!(
+            "closed-list refresh plans per frame (VICTORY_CLOSED_FRONT=1): {:.3} ms building at close, \
+             {hits:.1} submissions reused, {misses:.1} fell back, {:.3} ms gathering and joining hits",
+            close_ns / 1e6,
+            join_ns / 1e6
+        );
+    }
     let (inline, kept) = crate::shadow::wide_join_inline_counts();
     if inline + kept > 0 {
         tracing::info!(
@@ -13660,6 +13684,32 @@ struct ListFront {
     textures: Vec<std::sync::Arc<crate::texture::Staging>>,
 }
 
+fn closed_front_enabled() -> bool {
+    crate::asked_for!("VICTORY_CLOSED_FRONT")
+}
+
+static CLOSED_FRONT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+impl Deferred {
+    fn seal_front(&mut self, textures: bool) {
+        static EMPTY: OnceLock<std::sync::Arc<ListFront>> = OnceLock::new();
+        let plan = if self.copies.is_empty() {
+            EMPTY.get_or_init(Default::default).clone()
+        } else {
+            std::sync::Arc::new(list_front(&self.copies, textures, true))
+        };
+        self.closed_front = Some((self.copies.len(), plan));
+    }
+
+    /// New steps append or splice into this recording. The only in-place
+    /// edit extends a Step::Copy, which has no front refreshes. A changed
+    /// length needs the original scan.
+    fn closed_plan(&self) -> Option<std::sync::Arc<ListFront>> {
+        let (count, plan) = self.closed_front.as_ref()?;
+        (*count == self.copies.len()).then(|| plan.clone())
+    }
+}
+
 /// A list's steps as [`front_spans`] takes them, folded per copy
 /// ([`ListFront`]).
 fn list_front(steps: &[Step], textures: bool, collect_shadows: bool) -> ListFront {
@@ -13737,7 +13787,7 @@ fn join_keys<'a>(lists: impl Iterator<Item = &'a [(usize, usize, usize, bool)]>,
             });
             // What the list refreshes before it writes the copy counts unless
             // an earlier list of this part gave the copy to shaders.
-            if given[i] != part && from < to {
+            if given[i] != part && from <= to {
                 (spans[i].1, spans[i].2) = (spans[i].1.min(from), spans[i].2.max(to));
             }
             if written {
@@ -13750,14 +13800,14 @@ fn join_keys<'a>(lists: impl Iterator<Item = &'a [(usize, usize, usize, bool)]>,
 }
 
 /// [`join_keys`] of the lists' parts, with their copies.
-fn join_fronts(fronts: &[ListFront], parts: &[usize]) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
+fn join_fronts<F: std::borrow::Borrow<ListFront>>(fronts: &[F], parts: &[usize]) -> Vec<fast::Span> {
     let mut shadows: ByCopy<std::sync::Arc<crate::shadow::Shadow>> = ByCopy::default();
     for front in fronts {
-        for (key, shadow) in &front.shadows {
+        for (key, shadow) in &front.borrow().shadows {
             shadows.entry(*key).or_insert_with(|| shadow.clone());
         }
     }
-    join_keys(fronts.iter().map(|f| f.copies.as_slice()), parts)
+    join_keys(fronts.iter().map(|f| f.borrow().copies.as_slice()), parts)
         .into_iter()
         .filter_map(|(key, from, to)| Some((shadows.remove(&key)?, from, to)))
         .collect()
@@ -13765,7 +13815,40 @@ fn join_fronts(fronts: &[ListFront], parts: &[usize]) -> Vec<(std::sync::Arc<cra
 
 #[cfg(test)]
 mod front_tests {
-    use super::{Touch, fold_touches, front_spans, join_keys};
+    use super::{Deferred, Step, Touch, fold_touches, front_spans, join_keys};
+    use std::sync::Arc;
+
+    #[test]
+    fn cache_belongs_to_one_recording_and_rejects_appends() {
+        let mut d = Deferred::default();
+        assert!(d.closed_plan().is_none());
+        d.seal_front(true);
+        assert!(d.closed_plan().unwrap().copies.is_empty());
+        d.copies.push(Step::Copy(10, 20, 4));
+        assert!(d.closed_plan().is_none());
+
+        d.seal_front(true);
+        let first = d.closed_plan().unwrap();
+        assert!(Arc::ptr_eq(&first, &d.closed_plan().unwrap()));
+        // Extending the tail copy changes no refresh or texture.
+        if let Some(Step::Copy(_, _, len)) = d.copies.last_mut() {
+            *len += 4;
+        }
+        assert!(Arc::ptr_eq(&first, &d.closed_plan().unwrap()));
+
+        d.copies.insert(0, Step::Copy(100, 200, 4));
+        assert!(d.closed_plan().is_none());
+        d.seal_front(true);
+        assert!(!Arc::ptr_eq(&first, &d.closed_plan().unwrap()));
+
+        d.clear_reuse();
+        d.copies.extend([Step::Copy(1, 2, 4), Step::Copy(3, 4, 4)]);
+        assert!(d.closed_plan().is_none());
+        d.seal_front(true);
+        d.clear_reuse_v2(false);
+        d.copies.extend([Step::Copy(1, 2, 4), Step::Copy(3, 4, 4)]);
+        assert!(d.closed_plan().is_none());
+    }
 
     /// Random submissions of lists (refreshes and shaders' writes of a few
     /// copies, new parts now and then): each list folded on its own and the
@@ -13797,7 +13880,7 @@ mod front_tests {
                         whole.push(Touch::Write(key));
                     } else {
                         let from = next(100);
-                        let to = from + 1 + next(50);
+                        let to = from + next(50);
                         mine.push(Touch::Refresh(key, from, to));
                         whole.push(Touch::Refresh(key, from, to));
                     }
@@ -14414,6 +14497,29 @@ impl Batch {
         }
     }
 
+    /// Join each list's summary in submission order. Texture scheduling
+    /// and the retained spans still belong to this submission.
+    fn joined_front<F: std::borrow::Borrow<ListFront>>(
+        &mut self,
+        fronts: &[F],
+        parts: &[usize],
+        reuse_spans: bool,
+        due: &mut Vec<std::sync::Arc<crate::texture::Staging>>,
+    ) -> Vec<fast::Span> {
+        for staging in fronts.iter().flat_map(|front| &front.borrow().textures) {
+            if self.texture_due_staging(staging) {
+                due.push(staging.clone());
+            }
+        }
+        if !reuse_spans {
+            return join_fronts(fronts, parts);
+        }
+        join_keys(fronts.iter().map(|front| front.borrow().copies.as_slice()), parts)
+            .into_iter()
+            .filter_map(|(key, from, to)| Some((self.spans[*self.spans_at.get(&key)?].0.clone(), from, to)))
+            .collect()
+    }
+
     /// Before the steps of `runs` ([`refresh_front`]), a new part of the
     /// submission beginning at each of `parts`.
     fn refresh_front(&mut self, runs: &[&HostList], parts: &[usize]) {
@@ -14441,6 +14547,24 @@ impl Batch {
         // guard-4).
         let fast_prep = crate::watch::fast_prep();
         let reuse_spans = fast_prep && !self.spans_at.is_empty();
+        if closed_front_enabled() {
+            let started = std::time::Instant::now();
+            // Release each list's lock before the next lookup, since the
+            // same list may run twice. A miss leaves the batch untouched.
+            let fronts: Option<Vec<_>> = runs.iter().map(|list| list.deferred().closed_plan()).collect();
+            if let Some(fronts) = fronts {
+                planning.next("refreshes in front: the spans");
+                let spans = self.joined_front(&fronts, parts, reuse_spans, &mut due);
+                CLOSED_FRONT[1].fetch_add(1, Ordering::Relaxed);
+                CLOSED_FRONT[3].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                if let Some(t) = t_plan {
+                    CARD_SUB_SPLIT[4].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                }
+                self.refresh_spans(spans, due, planning);
+                return;
+            }
+            CLOSED_FRONT[2].fetch_add(1, Ordering::Relaxed);
+        }
         let steps: usize = runs.iter().map(|list| list.deferred().copies.len()).sum();
         if (wide_plan() || crate::watch::port_guard_plan()) && runs.len() >= 2 && steps >= WIDE_PLAN_STEPS {
             #[derive(Clone, Copy)]
@@ -14466,21 +14590,7 @@ impl Batch {
             drop(lists);
             planning.next("refreshes in front: the spans");
             let fronts: Vec<ListFront> = fronts.iter().map(|m| m.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default()).collect();
-            for front in &fronts {
-                for staging in &front.textures {
-                    if self.texture_due_staging(staging) {
-                        due.push(staging.clone());
-                    }
-                }
-            }
-            let spans = if reuse_spans {
-                join_keys(fronts.iter().map(|f| f.copies.as_slice()), parts)
-                    .into_iter()
-                    .filter_map(|(key, from, to)| Some((self.spans[*self.spans_at.get(&key)?].0.clone(), from, to)))
-                    .collect()
-            } else {
-                join_fronts(&fronts, parts)
-            };
+            let spans = self.joined_front(&fronts, parts, reuse_spans, &mut due);
             if let Some(t) = t_plan {
                 CARD_SUB_SPLIT[4].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
             }
