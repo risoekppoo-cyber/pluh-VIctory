@@ -111,6 +111,16 @@ pub(super) trait Work: Send {
     /// Told just before [`Work::go`] of a submission: the highest mark of
     /// what it is made of and of the waits its queue went past.
     fn marked(&mut self, _mark: u64) {}
+    /// Whether the line tells [`Work::stands`] what it waits for
+    /// (`VICTORY_THIN_HEAD_FIRST`).
+    fn hints() -> bool {
+        false
+    }
+    /// Told, at each look for something to do, of the oldest first entry of
+    /// a queue that stands for work not known yet and is not free to go: its
+    /// number and what it waits for (`None`: there is none). No lock of the
+    /// line is held.
+    fn stands(_at: Option<(u64, &Self::Ask)>) {}
 }
 
 struct Entry<W> {
@@ -358,23 +368,33 @@ impl<W: Work> Lane<W> {
     /// Does one entry: the oldest that is the first of its queue and free to
     /// run. Whether there was one. Only one thread calls this.
     fn step(&self, limit: u64) -> bool {
-        // Each queue's first entry, oldest first.
-        let mut heads: Vec<(u64, usize, Option<W::Ask>, bool)> = Vec::new();
-        // Whether one of them stands for others not known yet.
+        // Each queue's first entry, oldest first, and whether it stands for
+        // others not known yet.
+        let mut heads: Vec<(u64, usize, Option<W::Ask>, bool, bool)> = Vec::new();
+        // Whether one of them does.
         let mut folded = false;
         {
             let state = self.lock();
             for e in state.items.iter().take_while(|e| e.number < limit) {
                 if !heads.iter().any(|h| h.1 == e.queue) {
-                    heads.push((e.number, e.queue, e.what.ask(), e.what.shows()));
+                    heads.push((e.number, e.queue, e.what.ask(), e.what.shows(), e.what.folded()));
                     folded |= e.what.folded();
                 }
             }
         }
+        if W::hints() {
+            // (`VICTORY_THIN_HEAD_FIRST`) The oldest of them whose parts are
+            // not known yet: what it waits for is done first. Made again at
+            // every look, so it follows the line as it moves.
+            W::stands(heads.iter().find_map(|(number, _, ask, _, unknown)| match ask {
+                Some(ask) if *unknown && !W::met(ask) => Some((*number, ask)),
+                _ => None,
+            }));
+        }
         let Some(&(first, ..)) = heads.first() else {
             return false;
         };
-        let ready = heads.iter().find(|(number, _, ask, shows)| match ask {
+        let ready = heads.iter().find(|(number, _, ask, shows, _)| match ask {
             Some(ask) => W::met(ask),
             // A present comes behind everything given before it.
             None => !shows || *number == first || !super::forces(),
@@ -601,6 +621,17 @@ impl Work for Job {
             crate::port_journal::set_mark(mark);
         } else {
             crate::heap_marks::set_mark(mark);
+        }
+    }
+
+    fn hints() -> bool {
+        crate::list::thin::head_first()
+    }
+
+    fn stands(at: Option<(u64, &Ask)>) {
+        match at {
+            Some((number, Ask::Lists(recordings))) => crate::list::thin::hint_head(Some((number, &recordings[..]))),
+            _ => crate::list::thin::hint_head(None),
         }
     }
 
@@ -1116,15 +1147,33 @@ mod tests {
         Present(&'static str, Log),
         /// Takes others of its kind, waits that are met, and signals along.
         Group(Vec<&'static str>, Log, Vec<(usize, u64)>),
+        /// Stands for its parts, known once the fence has the value (as a
+        /// submission whose lists are being translated).
+        Lists(usize, u64, Vec<T>),
     }
 
     impl Work for T {
         type Ask = (usize, u64);
         fn ask(&self) -> Option<(usize, u64)> {
             match self {
-                &T::Wait(fence, value) => Some((fence, value)),
+                &T::Wait(fence, value) | &T::Lists(fence, value, _) => Some((fence, value)),
                 _ => None,
             }
+        }
+        fn folded(&self) -> bool {
+            matches!(self, T::Lists(..))
+        }
+        fn unfold(self) -> Vec<T> {
+            match self {
+                T::Lists(_, _, parts) => parts,
+                other => vec![other],
+            }
+        }
+        fn hints() -> bool {
+            HINTING.get()
+        }
+        fn stands(at: Option<(u64, &(usize, u64))>) {
+            STOOD.with(|s| s.borrow_mut().push(at.map(|a| a.0)));
         }
         fn met(ask: &(usize, u64)) -> bool {
             crate::fence::completed(ask.0 as This) >= ask.1
@@ -1133,7 +1182,7 @@ mod tests {
             matches!(self, T::Present(..))
         }
         fn runs(&self) -> bool {
-            matches!(self, T::Run(..) | T::Slow(..) | T::Group(..))
+            matches!(self, T::Run(..) | T::Slow(..) | T::Group(..) | T::Lists(..))
         }
         fn take_along(&mut self, next: T) -> Result<bool, T> {
             let T::Group(names, _, signals) = self else {
@@ -1154,6 +1203,7 @@ mod tests {
         }
         fn go(self, forced: bool) {
             match self {
+                T::Lists(..) => unreachable!("a folded one is unfolded, never done"),
                 T::Wait(..) => {
                     if forced {
                         FORCED_HERE.with(|f| f.set(f.get() + 1));
@@ -1202,6 +1252,53 @@ mod tests {
         static LATER: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
         /// The marks submissions were done with, by name.
         static MARKS: std::cell::RefCell<Vec<(String, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+        /// [`Work::hints`] in a test, and what [`Work::stands`] was told.
+        static HINTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static STOOD: std::cell::RefCell<Vec<Option<u64>>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// (`VICTORY_THIN_HEAD_FIRST`) The line is told, at every look, the
+    /// oldest first entry of a queue whose parts are not known and that is
+    /// not free to go (the one whose lists are translated first), and
+    /// nothing once there is none; what it does, and in what order, is the
+    /// same as without.
+    #[test]
+    fn the_line_tells_what_its_oldest_unknown_submission_waits_for() {
+        let run_with = |hinting: bool| {
+            HINTING.set(hinting);
+            STOOD.take();
+            let lane = Lane::new();
+            let log: Log = Default::default();
+            let f = fence();
+            let run = |name| T::Run(name, log.clone());
+            lane.push(1, [T::Lists(f, 1, vec![run("a1"), run("a2")])]);
+            lane.push(2, [run("b")]);
+            lane.push(3, [T::Lists(f, 2, vec![run("c")])]);
+            lane.push(1, [run("a3")]);
+            look(&lane);
+            let first = STOOD.take();
+            crate::fence::set(f as This, 1);
+            look(&lane);
+            let second = STOOD.take();
+            crate::fence::set(f as This, 2);
+            look(&lane);
+            let third = STOOD.take();
+            HINTING.set(false);
+            let state = lane.lock();
+            assert_eq!((state.presents, state.runs, state.items.len()), (0, 0, 0));
+            (log.lock().unwrap().clone(), first, second, third)
+        };
+        let (order, first, second, third) = run_with(true);
+        assert_eq!(order, ["b", "a1", "a2", "a3", "c"]);
+        // b goes; then entry 0 (queue 1) is the oldest that stands.
+        assert_eq!(first, [Some(0), Some(0)], "{first:?}");
+        // Entry 0 is free and unfolds: entry 2 (queue 3) is the one now.
+        assert!(!second.is_empty() && second.iter().all(|s| *s == Some(2)), "{second:?}");
+        assert!(!third.is_empty() && third.iter().all(|s| s.is_none()), "nothing stands: {third:?}");
+        // Without, nothing is told and nothing else changes.
+        let (without, first, second, third) = run_with(false);
+        assert_eq!(without, order);
+        assert!(first.is_empty() && second.is_empty() && third.is_empty());
     }
 
     /// Renderer port #7: a submission is done with the mark taken when it

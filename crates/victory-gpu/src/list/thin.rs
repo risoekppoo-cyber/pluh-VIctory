@@ -138,13 +138,7 @@ impl Front {
         let fresh = held(&WORDS).pop().unwrap_or_else(|| Vec::with_capacity(CHUNK + 256));
         let words = std::mem::replace(&mut self.words, fresh);
         CHUNKS.fetch_add(1, Relaxed);
-        let schedule = {
-            let mut inner = held(&recording.inner);
-            inner.chunks.push_back(words);
-            !std::mem::replace(&mut inner.scheduled, true)
-        };
-        if schedule {
-            held(&READY).push_back(recording.clone());
+        if schedule(&READY, recording, words) {
             WORK.notify_one();
         }
     }
@@ -159,11 +153,234 @@ impl Front {
     }
 }
 
+/// Puts `words` behind what `recording` has; whether that gave it its one
+/// ticket in `ready` (it had none: it is neither there nor being
+/// translated). Under `inner`, so a thread that finds no more words and gives
+/// the ticket back ([`take_chunk`]) cannot miss these.
+fn schedule(ready: &Mutex<Ready>, recording: &Arc<Recording>, words: Vec<u64>) -> bool {
+    let schedule = {
+        let mut inner = held(&recording.inner);
+        inner.chunks.push_back(words);
+        !std::mem::replace(&mut inner.scheduled, true)
+    };
+    if schedule {
+        held(ready).fifo.push_back(recording.clone());
+    }
+    schedule
+}
+
+/// The next words of a recording to translate; none left: its ticket is
+/// given back (under `inner`, as [`schedule`] takes it).
+fn take_chunk(inner: &mut Inner) -> Option<Vec<u64>> {
+    let chunk = inner.chunks.pop_front();
+    if chunk.is_none() {
+        inner.scheduled = false;
+    }
+    chunk
+}
+
 /// Streams' memory to use again.
 static WORDS: Mutex<Vec<Vec<u64>>> = Mutex::new(Vec::new());
 /// Recordings with words to translate.
-static READY: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
+static READY: Mutex<Ready> = Mutex::new(Ready::new());
 static WORK: Condvar = Condvar::new();
+
+/// (`VICTORY_THIN_HEAD_FIRST=1`, default off) Whether a free translating
+/// thread takes a recording that the oldest submission of the line waits for
+/// before the others that are ready (see [`Ready::take`]).
+pub(crate) fn head_first() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = wanted() && std::env::var_os("VICTORY_THIN_HEAD_FIRST").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("recordings the line's oldest submission waits for are translated first (VICTORY_THIN_HEAD_FIRST=1)");
+        }
+        on
+    })
+}
+
+/// (`VICTORY_THIN_HEAD_BOOST=1` with [`head_first`], default off) Whether a
+/// thread translating such a recording does so at the highest priority, until
+/// it has translated what there is of it.
+fn head_boost() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = head_first() && std::env::var_os("VICTORY_THIN_HEAD_BOOST").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("and at the highest priority (VICTORY_THIN_HEAD_BOOST=1)");
+        }
+        on
+    })
+}
+
+/// The most recordings a hint names.
+const HINT_MOST: usize = 16;
+
+/// Recordings with words to translate, each once ([`Inner::scheduled`] is its
+/// ticket), and which of them the line waits for first.
+struct Ready {
+    fifo: VecDeque<Arc<Recording>>,
+    hint: Hint,
+}
+
+/// (`VICTORY_THIN_HEAD_FIRST`) Recordings, by address, of the oldest
+/// submission of the line whose lists are not translated yet, as the line's
+/// thread saw them last. Only an order of preference: an address is never
+/// looked through, and one that is stale (translated, gone, or used again by
+/// another recording) at worst has a recording taken a little early.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Hint {
+    /// What it was made of ([`hint_key`]; 0: no hint).
+    key: u64,
+    ids: [usize; HINT_MOST],
+    len: usize,
+}
+
+impl Hint {
+    const NONE: Hint = Hint { key: 0, ids: [0; HINT_MOST], len: 0 };
+
+    fn names(&self, recording: &Arc<Recording>) -> bool {
+        self.ids[..self.len].contains(&(Arc::as_ptr(recording) as usize))
+    }
+}
+
+/// How a recording was taken out of [`Ready`] (its place in [`HEAD_STATS`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Took {
+    /// The first in line, not one the hint names.
+    Fifo,
+    /// One the hint names, which was first in line anyway.
+    HintedFirst,
+    /// One the hint names, before others in line.
+    HintedAhead,
+}
+
+impl Took {
+    fn counted(self) {
+        HEAD_STATS[self as usize].fetch_add(1, Relaxed);
+    }
+}
+
+impl Ready {
+    const fn new() -> Self {
+        Ready { fifo: VecDeque::new(), hint: Hint::NONE }
+    }
+
+    /// The recording a free thread translates next: with `head_first`, the
+    /// first in line that the hint names, else the first in line. Nothing
+    /// but the order changes: each recording is here once, and whoever takes
+    /// it translates it alone until it gives its ticket back.
+    fn take(&mut self, head_first: bool) -> Option<(Arc<Recording>, Took)> {
+        if head_first && self.hint.len > 0 {
+            let hint = &self.hint;
+            if let Some(at) = self.fifo.iter().position(|r| hint.names(r)) {
+                let took = if at == 0 { Took::HintedFirst } else { Took::HintedAhead };
+                return self.fifo.remove(at).map(|r| (r, took));
+            }
+        }
+        self.fifo.pop_front().map(|r| (r, Took::Fifo))
+    }
+}
+
+/// What a hint of the recordings of the line's entry `number` is made of: the
+/// entry and how many of them are not translated yet (a hint is made again
+/// when either changes).
+fn hint_key(number: u64, left: usize) -> u64 {
+    (number.wrapping_add(1) << 16) | left.min(0xffff) as u64
+}
+
+/// The hint made of `recordings` not translated yet (the first
+/// [`HINT_MOST`]), for the line's entry `number`.
+fn hint_of(number: u64, recordings: &[Arc<Recording>]) -> Hint {
+    let mut hint = Hint::NONE;
+    let mut left = 0;
+    for r in recordings.iter().filter(|r| !r.done()) {
+        if hint.len < HINT_MOST {
+            hint.ids[hint.len] = Arc::as_ptr(r) as usize;
+            hint.len += 1;
+        }
+        left += 1;
+    }
+    if hint.len > 0 {
+        hint.key = hint_key(number, left);
+    }
+    hint
+}
+
+/// The key of the hint in [`READY`] (only the line's thread changes it).
+static HINTED: AtomicU64 = AtomicU64::new(0);
+
+/// (`VICTORY_THIN_HEAD_FIRST`) The line's oldest submission whose lists are
+/// not translated, entry `number`, waits for `recordings` (`None`: no
+/// submission waits for lists). By the line's thread, with no lock of the
+/// line held; it takes [`READY`]'s lock only when the hint changes, and calls
+/// nothing while it holds it.
+pub(crate) fn hint_head(head: Option<(u64, &[Arc<Recording>])>) {
+    let hint = match head {
+        Some((number, recordings)) => {
+            let left = recordings.iter().filter(|r| !r.done()).count();
+            if left == 0 {
+                Hint::NONE
+            } else if HINTED.load(Relaxed) == hint_key(number, left) {
+                return;
+            } else {
+                hint_of(number, recordings)
+            }
+        }
+        None => Hint::NONE,
+    };
+    if HINTED.load(Relaxed) == hint.key {
+        return;
+    }
+    held(&READY).hint = hint;
+    HINTED.store(hint.key, Relaxed);
+    if hint.key != 0 {
+        HEAD_STATS[HINTS].fetch_add(1, Relaxed);
+    }
+}
+
+/// (`VICTORY_THIN_HEAD_FIRST`) Since the last line of the log: recordings
+/// taken ([`Took`]: first in line and not hinted, hinted and first in line,
+/// hinted ahead of others); hints made; recordings translated at the highest
+/// priority (`VICTORY_THIN_HEAD_BOOST`).
+static HEAD_STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+const HINTS: usize = 3;
+const BOOSTED: usize = 4;
+
+/// (`VICTORY_THIN_HEAD_BOOST`) This thread at the highest priority while it
+/// is held; at its priority before again when it is dropped (unwinding too).
+struct Boost(Option<i32>);
+
+impl Boost {
+    fn new() -> Self {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+        };
+        /// `THREAD_PRIORITY_ERROR_RETURN` (`MAXLONG`).
+        const UNKNOWN: i32 = i32::MAX;
+        // SAFETY: this thread's own priority.
+        let was = unsafe { GetThreadPriority(GetCurrentThread()) };
+        if was != UNKNOWN
+            && was < THREAD_PRIORITY_HIGHEST
+            // SAFETY: as above.
+            && unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) } != 0
+        {
+            HEAD_STATS[BOOSTED].fetch_add(1, Relaxed);
+            return Boost(Some(was));
+        }
+        Boost(None)
+    }
+}
+
+impl Drop for Boost {
+    fn drop(&mut self) {
+        if let Some(was) = self.0 {
+            use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+            // SAFETY: this thread's own priority, as it was.
+            unsafe { SetThreadPriority(GetCurrentThread(), was) };
+        }
+    }
+}
 /// Lists of ours nobody uses, closed (matches 1+ frame working set of ~200–220 lists).
 static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 const BACKS_MOST: usize = 256;
@@ -248,8 +465,7 @@ impl Recording {
         loop {
             let (chunk, back) = {
                 let mut inner = held(&self.inner);
-                let Some(chunk) = inner.chunks.pop_front() else {
-                    inner.scheduled = false;
+                let Some(chunk) = take_chunk(&mut inner) else {
                     if rec_began.is_some() && rec_us > 0 {
                         WORKER_US[worker_id.min(7)].fetch_add(rec_us, Relaxed);
                         MAX_REC_US.fetch_max(rec_us, Relaxed);
@@ -339,16 +555,22 @@ fn start() {
         let worker = move || {
             crate::cores::keep_many_on_fast_cores("victory-list");
             crate::queue::no_drain_here();
+            let (head_first, boost) = (head_first(), head_boost());
             loop {
-                let recording = {
+                let (recording, took) = {
                     let mut ready = held(&READY);
                     loop {
-                        match ready.pop_front() {
+                        match ready.take(head_first) {
                             Some(r) => break r,
                             None => ready = WORK.wait(ready).unwrap_or_else(|e| e.into_inner()),
                         }
                     }
                 };
+                if head_first {
+                    took.counted();
+                }
+                // (Dropped once the recording is left, also when it panics.)
+                let _boost = (boost && took != Took::Fifo).then(Boost::new);
                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| recording.run(i))).is_err() {
                     crate::host::fail(format_args!("a thread that translates lists panicked"));
                 }
@@ -391,6 +613,17 @@ pub(crate) fn line(frames: f64) {
         CHUNKS.swap(0, Relaxed) as f64 / frames,
         s[3]
     );
+    if head_first() {
+        let h = HEAD_STATS.each_ref().map(|s| s.swap(0, Relaxed) as f64 / frames);
+        tracing::info!(
+            "recordings taken by threads of ours per frame (VICTORY_THIN_HEAD_FIRST): {:.1} the line's oldest submission waits for ({:.1} of them ahead of others in line), {:.1} in the line's order; {:.1} hints; {:.1} at the highest priority (VICTORY_THIN_HEAD_BOOST)",
+            h[Took::HintedFirst as usize] + h[Took::HintedAhead as usize],
+            h[Took::HintedAhead as usize],
+            h[Took::Fifo as usize],
+            h[HINTS],
+            h[BOOSTED],
+        );
+    }
     crate::draw::thin_split_line(frames);
 }
 
@@ -1302,5 +1535,177 @@ mod tests {
         std::hint::black_box(&mut slot)[1] = 99;
         assert_eq!(kept[1], 2);
         assert_eq!(record(0), [0; RECORD]);
+    }
+
+    /// (`VICTORY_THIN_HEAD_FIRST`) A hint names the recordings not translated
+    /// yet, at most [`HINT_MOST`], and is made again when fewer are left; a
+    /// free thread takes the first in line that it names, else the first in
+    /// line; a recording is in line once whatever is handed over.
+    #[test]
+    fn a_hint_names_what_is_left_and_only_changes_the_order() {
+        let recs: Vec<Arc<Recording>> = (0..20).map(|_| Arc::new(Recording::new(0))).collect();
+        recs[1].done.store(true, Release);
+        let hint = hint_of(5, &recs);
+        assert_eq!(hint.len, HINT_MOST);
+        assert!(!hint.names(&recs[1]), "translated");
+        assert!(hint.names(&recs[0]) && hint.names(&recs[16]) && !hint.names(&recs[17]), "the first sixteen left");
+        assert_eq!(hint.key, hint_key(5, 19));
+        assert!(hint_key(5, 19) != hint_key(5, 18) && hint_key(5, 1) != hint_key(6, 1) && hint_key(0, 1) != 0);
+        assert_eq!(hint_of(5, &recs[1..2]), Hint::NONE, "nothing left: no hint");
+
+        let ready = Mutex::new(Ready::new());
+        for r in &recs[..4] {
+            assert!(schedule(&ready, r, vec![0]), "its ticket");
+        }
+        assert!(!schedule(&ready, &recs[2], vec![1]), "it has its ticket already");
+        let mut ready = held(&ready);
+        assert_eq!(ready.fifo.len(), 4);
+        let mut hint = hint_of(9, &recs[2..3]);
+        // A stale address (of nothing in line) is only passed over.
+        hint.ids[hint.len] = 0x10;
+        hint.len += 1;
+        ready.hint = hint;
+        let took = |ready: &mut Ready, head_first| ready.take(head_first).map(|(r, t)| (recs.iter().position(|x| Arc::ptr_eq(x, &r)), t));
+        assert_eq!(took(&mut ready, false), Some((Some(0), Took::Fifo)), "the switch off: the line's order");
+        assert_eq!(took(&mut ready, true), Some((Some(2), Took::HintedAhead)));
+        assert_eq!(took(&mut ready, true), Some((Some(1), Took::Fifo)), "nothing hinted is left in line");
+        ready.hint = hint_of(10, &recs[3..4]);
+        assert_eq!(took(&mut ready, true), Some((Some(3), Took::HintedFirst)));
+        assert_eq!(took(&mut ready, true), None);
+        drop(ready);
+        for r in &recs[..4] {
+            held(&r.inner).chunks.clear();
+        }
+    }
+
+    /// (`VICTORY_THIN_HEAD_FIRST`) With one thread, a recording it is
+    /// translating is translated to what there is of it (never left half
+    /// way), and then the one the line waits for comes before one ahead of it
+    /// in line: done in fewer turns, with every chunk translated once, in
+    /// order.
+    #[test]
+    fn what_the_line_waits_for_is_translated_next_and_nothing_is_left_half_way() {
+        let run = |head_first: bool| -> Vec<(usize, u64)> {
+            let ready = Mutex::new(Ready::new());
+            let recs: Vec<Arc<Recording>> = (0..3).map(|_| Arc::new(Recording::new(0))).collect();
+            for (i, n) in [(0, 3), (1, 4), (2, 1)] {
+                for k in 0..n {
+                    schedule(&ready, &recs[i], vec![k]);
+                }
+            }
+            let (mut current, took) = held(&ready).take(head_first).expect("in line");
+            assert!(Arc::ptr_eq(&current, &recs[0]) && took == Took::Fifo, "no hint yet");
+            // The line now waits for recording 2.
+            held(&ready).hint = hint_of(7, &recs[2..]);
+            let mut done = Vec::new();
+            loop {
+                let i = recs.iter().position(|r| Arc::ptr_eq(r, &current)).expect("ours");
+                while let Some(chunk) = take_chunk(&mut held(&current.inner)) {
+                    done.push((i, chunk[0]));
+                }
+                match held(&ready).take(head_first) {
+                    Some((next, _)) => current = next,
+                    None => break,
+                }
+            }
+            done
+        };
+        let first = run(true);
+        let fifo = run(false);
+        assert_eq!(first, [(0, 0), (0, 1), (0, 2), (2, 0), (1, 0), (1, 1), (1, 2), (1, 3)]);
+        assert_eq!(fifo, [(0, 0), (0, 1), (0, 2), (1, 0), (1, 1), (1, 2), (1, 3), (2, 0)]);
+        let at = |d: &[(usize, u64)]| d.iter().position(|c| c.0 == 2).expect("translated");
+        assert!(at(&first) < at(&fifo));
+    }
+
+    /// (`VICTORY_THIN_HEAD_FIRST`) Fronts handing over, the line's thread
+    /// making hints (some stale), and threads taking and translating, in
+    /// orders of a seeded generator: each recording has one ticket, in line
+    /// or with one thread, never two; words handed over always have one; and
+    /// in the end every chunk is translated once, in the order it was handed
+    /// over, with the switch on or off.
+    #[test]
+    fn hints_keep_one_translator_per_recording_and_every_chunk_in_order() {
+        const RECS: usize = 6;
+        const TOTAL: u64 = 5;
+        for seed in 0..64u64 {
+            for workers in 1..=4 {
+                for head_first in [false, true] {
+                    let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ workers as u64;
+                    let mut next = |n: usize| {
+                        x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                        ((x >> 33) % n as u64) as usize
+                    };
+                    let ready = Mutex::new(Ready::new());
+                    let recs: Vec<Arc<Recording>> = (0..RECS).map(|_| Arc::new(Recording::new(0))).collect();
+                    let index = |r: &Arc<Recording>| recs.iter().position(|x| Arc::ptr_eq(x, r)).expect("ours");
+                    let mut written = [0u64; RECS];
+                    let mut translated: Vec<Vec<u64>> = vec![Vec::new(); RECS];
+                    let mut owner: Vec<Option<usize>> = vec![None; workers];
+                    let mut ticks = 0;
+                    loop {
+                        let all_written = written.iter().all(|&n| n == TOTAL);
+                        if all_written && owner.iter().all(Option::is_none) && held(&ready).fifo.is_empty() {
+                            break;
+                        }
+                        ticks += 1;
+                        assert!(ticks < 100_000, "it ends");
+                        match next(5) {
+                            0 | 1 if !all_written => {
+                                let r = loop {
+                                    let r = next(RECS);
+                                    if written[r] < TOTAL {
+                                        break r;
+                                    }
+                                };
+                                schedule(&ready, &recs[r], vec![((r as u64) << 32) | written[r]]);
+                                written[r] += 1;
+                            }
+                            2 => {
+                                let some: Vec<Arc<Recording>> = recs.iter().filter(|_| next(3) == 0).cloned().collect();
+                                let mut hint = if next(4) == 0 { Hint::NONE } else { hint_of(ticks, &some) };
+                                if hint.len < HINT_MOST && next(2) == 0 {
+                                    hint.ids[hint.len] = 0x10 + 8 * next(1000);
+                                    hint.len += 1;
+                                }
+                                held(&ready).hint = hint;
+                            }
+                            _ => {
+                                let w = next(workers);
+                                match owner[w] {
+                                    None => {
+                                        let taken = held(&ready).take(head_first);
+                                        if let Some((r, took)) = taken {
+                                            let i = index(&r);
+                                            assert!(!owner.contains(&Some(i)), "one translator per recording");
+                                            assert!(head_first || took == Took::Fifo);
+                                            owner[w] = Some(i);
+                                        }
+                                    }
+                                    Some(i) => match take_chunk(&mut held(&recs[i].inner)) {
+                                        Some(chunk) => {
+                                            assert_eq!(chunk[0] >> 32, i as u64);
+                                            translated[i].push(chunk[0] & 0xffff_ffff);
+                                        }
+                                        None => owner[w] = None,
+                                    },
+                                }
+                            }
+                        }
+                        let fifo: Vec<usize> = held(&ready).fifo.iter().map(index).collect();
+                        for i in 0..RECS {
+                            let tickets = fifo.iter().filter(|&&f| f == i).count() + owner.iter().filter(|&&o| o == Some(i)).count();
+                            let inner = held(&recs[i].inner);
+                            assert!(tickets <= 1, "one ticket");
+                            assert_eq!(inner.scheduled, tickets == 1, "the ticket is where it is");
+                            assert!(inner.chunks.is_empty() || inner.scheduled, "words handed over will be translated");
+                        }
+                    }
+                    for (i, t) in translated.iter().enumerate() {
+                        assert_eq!(*t, (0..TOTAL).collect::<Vec<_>>(), "recording {i}: each once, in order");
+                    }
+                }
+            }
+        }
     }
 }
