@@ -2213,11 +2213,18 @@ pub(crate) fn wide_join<A: Send + 'static, B>(a: impl FnOnce() -> A + Send + 'st
     let out: Arc<(Mutex<Option<std::thread::Result<A>>>, std::sync::Condvar)> =
         Arc::new((Mutex::new(None), std::sync::Condvar::new()));
     let out_w = out.clone();
+    // `a` is taken by whichever comes first: a kept thread, or this one once
+    // `b` is done (`VICTORY_WIDE_JOIN_INLINE=1`). Either way it runs once.
+    let claim = Arc::new(Mutex::new(Some(a)));
+    let claim_w = claim.clone();
     let workers = workers();
     {
         let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
         workers.there.fetch_add(1, Ordering::AcqRel);
         queue.push_back(Box::new(move || {
+            let Some(a) = claim_w.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+                return;
+            };
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(a));
             let mut slot = out_w.0.lock().unwrap_or_else(|e| e.into_inner());
             *slot = Some(res);
@@ -2227,6 +2234,21 @@ pub(crate) fn wide_join<A: Send + 'static, B>(a: impl FnOnce() -> A + Send + 'st
     workers.more.notify_one();
 
     let b_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(b));
+
+    if wide_join_inline() {
+        let unclaimed = claim.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(a) = unclaimed {
+            // No kept thread had started it: run it here rather than wait
+            // for one to wake (the same order as with no kept threads).
+            JOIN_INLINE[0].fetch_add(1, Ordering::Relaxed);
+            let a_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(a));
+            return match (a_res, b_res) {
+                (Ok(a), Ok(b)) => (a, b),
+                (Err(e), _) | (_, Err(e)) => std::panic::resume_unwind(e),
+            };
+        }
+        JOIN_INLINE[1].fetch_add(1, Ordering::Relaxed);
+    }
 
     let waiting = std::time::Instant::now();
     spin(|| out.0.try_lock().is_ok_and(|s| s.is_some()));
@@ -2242,6 +2264,23 @@ pub(crate) fn wide_join<A: Send + 'static, B>(a: impl FnOnce() -> A + Send + 'st
         (Ok(a), Ok(b)) => (a, b),
         (Err(e), _) | (_, Err(e)) => std::panic::resume_unwind(e),
     }
+}
+
+/// (`VICTORY_WIDE_JOIN_INLINE=1`, default off) Whether [`wide_join`] runs
+/// its kept-thread half itself when no kept thread has started it by the
+/// time its own half is done, instead of waiting for one to wake.
+fn wide_join_inline() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WIDE_JOIN_INLINE").is_some_and(|v| v == "1"))
+}
+
+/// [`wide_join`]s with `VICTORY_WIDE_JOIN_INLINE=1`: `[0]` run here (no kept
+/// thread had started), `[1]` started by a kept thread.
+static JOIN_INLINE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Takes [`JOIN_INLINE`]'s counts since the last call: (run here, by a kept thread).
+pub(crate) fn wide_join_inline_counts() -> (u64, u64) {
+    (JOIN_INLINE[0].swap(0, Ordering::Relaxed), JOIN_INLINE[1].swap(0, Ordering::Relaxed))
 }
 
 /// Calls `work` with every number under `n` on the kept [`wide`] threads and

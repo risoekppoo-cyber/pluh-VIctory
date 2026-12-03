@@ -12257,6 +12257,15 @@ fn submit_split_line(frames: f64) {
     );
     join::line(frames);
     fast::line(frames);
+    let (inline, kept) = crate::shadow::wide_join_inline_counts();
+    if inline + kept > 0 {
+        tracing::info!(
+            "joined pairs per frame (VICTORY_WIDE_JOIN_INLINE=1): {:.1} run by the submitting thread (no kept thread had \
+             started), {:.1} started by a kept thread",
+            inline as f64 / frames,
+            kept as f64 / frames
+        );
+    }
     let [first, again] = [0, 1].map(|i| HEAP_SYNC_FIRST[i].swap(0, Ordering::Relaxed) as f64 / frames);
     if first + again > 0.0 {
         tracing::info!(

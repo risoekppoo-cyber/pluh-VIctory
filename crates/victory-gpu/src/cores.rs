@@ -229,6 +229,24 @@ pub(crate) fn keep_many_on_fast_cores(what: &str) {
     ask(what, 3);
 }
 
+/// A priority ladder by stage, over [`helper_priority`] (both default off,
+/// `<n>` clamped to `-2..=2`): `VICTORY_LANE_PRIORITY=<n>` for the
+/// submitting lane (`victory-submit`), the one serial thread a frame waits
+/// on; `VICTORY_THIN_PRIORITY=<n>` for the list translators (`victory-list`),
+/// whose work is ahead of the lane's. Returns the switch and the priority.
+fn stage_priority(what: &str) -> Option<(&'static str, i32)> {
+    fn read(switch: &str) -> Option<i32> {
+        std::env::var(switch).ok()?.trim().parse::<i32>().ok().map(|p| p.clamp(-2, 2))
+    }
+    static LANE: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
+    static THIN: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
+    match what {
+        "victory-submit" => LANE.get_or_init(|| read("VICTORY_LANE_PRIORITY")).map(|p| ("VICTORY_LANE_PRIORITY", p)),
+        "victory-list" => THIN.get_or_init(|| read("VICTORY_THIN_PRIORITY")).map(|p| ("VICTORY_THIN_PRIORITY", p)),
+        _ => None,
+    }
+}
+
 /// Optional numeric priority override (`VICTORY_HELPER_PRIORITY=<n>`, clamped
 /// to `-2..=2`) applied in [`ask`] when a thread registers its affinity.
 fn helper_priority() -> Option<i32> {
@@ -247,6 +265,11 @@ fn ask(what: &str, from: u32) {
         // SAFETY: this thread's own priority.
         let set = unsafe { SetThreadPriority(GetCurrentThread(), priority) } != 0;
         tracing::debug!(what, priority, set, "the thread's priority (VICTORY_HELPER_PRIORITY)");
+    }
+    if let Some((switch, priority)) = stage_priority(what) {
+        // SAFETY: this thread's own priority.
+        let set = unsafe { SetThreadPriority(GetCurrentThread(), priority) } != 0;
+        tracing::info!(what, priority, set, switch, "the thread's own priority");
     }
     if stage() < from {
         return;

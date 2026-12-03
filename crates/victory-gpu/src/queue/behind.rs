@@ -282,6 +282,25 @@ impl<W: Work> Lane<W> {
                             LANE_SPLIT[0].fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
                         }
                     } else {
+                        // (`VICTORY_LANE_POLL_US`) A title-written value tells
+                        // nobody when it changes: look again after a short
+                        // high-resolution sleep, not the condvar's 1 ms. A wake
+                        // meanwhile is seen at the relock (`asked` moved).
+                        if let Some(us) = lane_poll_us()
+                            && state.items.front().is_some_and(|e| e.what.wait_kind() == 5)
+                        {
+                            let t = split.then(Instant::now);
+                            drop(state);
+                            poll_sleep(us);
+                            state = self.lock();
+                            LANE_POLLS.fetch_add(1, Relaxed);
+                            if let Some(t) = t {
+                                let ns = t.elapsed().as_nanos() as u64;
+                                LANE_SPLIT[1].fetch_add(ns, Relaxed);
+                                LANE_SPLIT[5].fetch_add(ns, Relaxed);
+                            }
+                            break;
+                        }
                         let kind = if split {
                             state.items.front().map_or(0, |e| e.what.wait_kind())
                         } else {
@@ -756,6 +775,55 @@ static STATS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
 /// (`VICTORY_SUBMIT_SPLIT=1`) Where `victory-submit` waits when not in `BUSY`:
 /// `[0] empty_ns`, `[1] blocked_ns`, `[2] timeouts`, `[3] lists_ns`, `[4] fence_ns`, `[5] value_ns`, `[6] present_ns`.
 static LANE_SPLIT: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+/// Polls made by `VICTORY_LANE_POLL_US` (reported with the lane waits).
+static LANE_POLLS: AtomicU64 = AtomicU64::new(0);
+
+/// (`VICTORY_LANE_POLL_US=<50..=1000>`, default off) How long the lane
+/// sleeps before it looks again at a title-written value it stands at.
+fn lane_poll_us() -> Option<u64> {
+    static US: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *US.get_or_init(|| {
+        let us = std::env::var("VICTORY_LANE_POLL_US").ok()?.trim().parse::<u64>().ok()?;
+        (50..=1000).contains(&us).then_some(us)
+    })
+}
+
+/// Sleeps about `us` microseconds on a per-thread high-resolution waitable
+/// timer; without one (older Windows), yields to the 1 ms sleep instead.
+fn poll_sleep(us: u64) {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{
+            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, INFINITE, SetWaitableTimer, TIMER_ALL_ACCESS,
+            WaitForSingleObject,
+        };
+        thread_local! {
+            static TIMER: usize = {
+                // SAFETY: no name, no attributes; the handle lives as long as the thread.
+                unsafe {
+                    CreateWaitableTimerExW(
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                        TIMER_ALL_ACCESS,
+                    ) as usize
+                }
+            };
+        }
+        let timer = TIMER.with(|t| *t);
+        if timer != 0 {
+            let due = -((us * 10) as i64); // relative, in 100 ns units
+            // SAFETY: a valid timer handle of this thread; no completion routine.
+            let set = unsafe { SetWaitableTimer(timer as _, &due, 0, None, std::ptr::null(), 0) };
+            if set != 0 {
+                // SAFETY: the same handle.
+                unsafe { WaitForSingleObject(timer as _, INFINITE) };
+                return;
+            }
+        }
+    }
+    std::thread::sleep(Duration::from_millis(1));
+}
 const RUNS: usize = 0;
 const PRESENTS: usize = 1;
 const DEPTH: usize = 2;
@@ -1017,7 +1085,7 @@ pub(super) fn line(frames: f64) {
         let ls = [0, 1, 2, 3, 4, 5, 6].map(|i| LANE_SPLIT[i].swap(0, Relaxed));
         let lms = |i: usize| ls[i] as f64 / (1_000_000.0 * frames);
         tracing::info!(
-            "submit lane waits (VICTORY_SUBMIT_SPLIT=1): empty {:.2} ms, blocked {:.2} ms ({:.1} timeouts/f: lists {:.2}, fence {:.2}, value {:.2}, present {:.2} ms)",
+            "submit lane waits (VICTORY_SUBMIT_SPLIT=1): empty {:.2} ms, blocked {:.2} ms ({:.1} timeouts/f: lists {:.2}, fence {:.2}, value {:.2}, present {:.2} ms); {:.1} value polls/f (VICTORY_LANE_POLL_US)",
             lms(0),
             lms(1),
             ls[2] as f64 / frames,
@@ -1025,6 +1093,7 @@ pub(super) fn line(frames: f64) {
             lms(4),
             lms(5),
             lms(6),
+            LANE_POLLS.swap(0, Relaxed) as f64 / frames,
         );
     }
 }
