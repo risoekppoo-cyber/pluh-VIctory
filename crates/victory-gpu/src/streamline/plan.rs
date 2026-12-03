@@ -230,8 +230,34 @@ impl Camera {
     /// clip-to-previous-clip matrices stay the identity and the camera stands
     /// at the origin looking down +z.
     pub fn constants(&self, jitter_multiplier: [f32; 2], mvec_multiplier: [f32; 2]) -> abi::Constants {
+        self.constants_with_projection_far(jitter_multiplier, mvec_multiplier, self.far)
+    }
+
+    /// FidelityFX accepts the plane distances in either order and takes the
+    /// infinite-depth convention from a flag. Streamline takes physical near
+    /// and far distances and a projection matrix.
+    pub(super) fn dlss_constants(
+        &self,
+        jitter_multiplier: [f32; 2],
+        mvec_multiplier: [f32; 2],
+        ordered_planes: bool,
+    ) -> abi::Constants {
+        if !ordered_planes {
+            return self.constants(jitter_multiplier, mvec_multiplier);
+        }
+        let camera = self.planes_in_order();
+        let projection_far = if camera.flags & FFX_DEPTH_INFINITE != 0 { f32::INFINITY } else { camera.far };
+        camera.constants_with_projection_far(jitter_multiplier, mvec_multiplier, projection_far)
+    }
+
+    fn constants_with_projection_far(
+        &self,
+        jitter_multiplier: [f32; 2],
+        mvec_multiplier: [f32; 2],
+        projection_far: f32,
+    ) -> abi::Constants {
         let aspect = self.render[0].max(1) as f32 / self.render[1].max(1) as f32;
-        let view_to_clip = projection(self.near, self.far, self.fov_y, aspect, self.depth_inverted());
+        let view_to_clip = projection(self.near, projection_far, self.fov_y, aspect, self.depth_inverted());
         let clip_to_view = invert(&view_to_clip).unwrap_or(IDENTITY);
         abi::Constants {
             base: abi::BaseStructure::new(abi::CONSTANTS, 2),
@@ -502,6 +528,39 @@ mod tests {
         assert_eq!(endless.planes_in_order(), endless);
         (endless.near, endless.far) = (0.15, 0.0);
         assert_eq!(endless.planes_in_order(), endless);
+    }
+
+    #[test]
+    fn dlss_constants_order_planes_when_enabled() {
+        let mut named = camera(FFX_DEPTH_INVERTED);
+        (named.near, named.far) = (10_000.0, 0.15);
+        let legacy = named.dlss_constants([1.0, 1.0], [1.0, 1.0], false);
+        let corrected = named.dlss_constants([1.0, 1.0], [1.0, 1.0], true);
+        assert_eq!((legacy.camera_near, legacy.camera_far), (10_000.0, 0.15));
+        assert_eq!(legacy.camera_view_to_clip[3][2], 10_000.0);
+        assert_eq!((corrected.camera_near, corrected.camera_far), (0.15, 10_000.0));
+        assert_eq!(corrected.depth_inverted, abi::TRUE);
+        assert_eq!(corrected.jitter_offset, legacy.jitter_offset);
+        assert_eq!(corrected.mvec_scale, legacy.mvec_scale);
+        let m = corrected.camera_view_to_clip;
+        assert!(((0.15 * m[2][2] + m[3][2]) / 0.15 - 1.0).abs() < 1e-6);
+        assert!(((10_000.0 * m[2][2] + m[3][2]) / 10_000.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn dlss_constants_respect_the_infinite_depth_flag_when_enabled() {
+        let mut named = camera(FFX_DEPTH_INVERTED | FFX_DEPTH_INFINITE);
+        (named.near, named.far) = (100.0, 0.5);
+        let c = named.dlss_constants([1.0, 1.0], [1.0, 1.0], true);
+        assert_eq!((c.camera_near, c.camera_far), (0.5, 100.0));
+        assert_eq!((c.camera_view_to_clip[2][2], c.camera_view_to_clip[3][2]), (0.0, 0.5));
+
+        // Standard-depth cameras can be endless too, already in physical order.
+        named.flags = FFX_DEPTH_INFINITE;
+        (named.near, named.far) = (0.5, 100.0);
+        let c = named.dlss_constants([1.0, 1.0], [1.0, 1.0], true);
+        assert_eq!((c.camera_near, c.camera_far), (0.5, 100.0));
+        assert_eq!((c.camera_view_to_clip[2][2], c.camera_view_to_clip[3][2]), (1.0, -0.5));
     }
 
     #[test]

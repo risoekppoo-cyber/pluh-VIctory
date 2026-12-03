@@ -2794,6 +2794,43 @@ fn an_lds_exchange_in_a_lane_branch_is_taken_wave_wide_with_the_switch_on() {
     eprintln!("ran on the hardware device: the exchange as the console runs it");
 }
 
+#[test]
+fn one_wave_pairs_recovers_only_audited_single_wave_groups() {
+    const SWITCH: &str = "VICTORY_WAVE_PAIRS_ONE";
+    let native = an_lds_exchange_in_a_lane_branch();
+    let old_pairs = super::TEST_PAIRS.replace(Some(false));
+    let old_first = super::TEST_PAIRS_FIRST.replace(Some(false));
+    let translate = |native: &NativeProgram| emitted_at_32_wide(native, Some(false));
+    let scoped = |native: &NativeProgram| super::switches::with_switches(&[(SWITCH, "1")], || translate(native));
+    let refused = |result| {
+        matches!(result, Err(ShaderError::Unsupported { what: "no wave32 lowering for this wave64 program", .. }))
+    };
+
+    super::set_container_hash("7168dd781ca7efb9");
+    assert!(refused(translate(&native)), "disabled by default");
+    let recovered = scoped(&native).expect("paired fallback for the audited program");
+    super::set_container_hash("");
+    assert!(refused(scoped(&native)), "missing container identity");
+    super::set_container_hash("2cc4c197ee29e291");
+    assert!(refused(scoped(&native)), "known-bad unlisted program");
+
+    let mut multi_wave = an_lds_exchange_in_a_lane_branch();
+    if let StageIo::Cs(cs) = &mut multi_wave.io {
+        cs.threads = [128, 1, 1];
+    }
+    super::set_container_hash("7168dd781ca7efb9");
+    assert!(!super::switches::with_switches(&[(SWITCH, "1")], || super::one_wave_pairs_for(&multi_wave)));
+    let outcome = |result: Result<HostShader, ShaderError>| result.map(|shader| shader.dxil).map_err(|e| e.to_string());
+    assert_eq!(outcome(scoped(&multi_wave)), outcome(translate(&multi_wave)), "groups larger than one wave");
+
+    super::TEST_PAIRS.set(Some(true));
+    let regular = translate(&native).expect("regular paired lowering");
+    assert_eq!(recovered.dxil, regular.dxil);
+    super::set_container_hash("");
+    super::TEST_PAIRS.set(old_pairs);
+    super::TEST_PAIRS_FIRST.set(old_first);
+}
+
 /// The same exchange in a per-lane loop of one console wave (a review's counter-examples for a
 /// console wave split in two: an unequal trip count between its halves, and a back edge only
 /// one half takes): lane t goes round (t >> 3) + 1 times, writing its sum to LDS and adding

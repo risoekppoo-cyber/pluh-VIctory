@@ -34,6 +34,33 @@ cargo build --profile diag --locked --bin whiplash-nvidia --features diagnostics
 
 ---
 
+## VIctory-Pluh fidelity profile
+
+Run `Play-SeriesX-Fidelity.ps1 -GameExe <path-to-title.exe>` from PowerShell.
+The launcher uses stock Series X 4K output and the RTX 5080 settings from the
+previous 4K test. That run measured 32.2 rendered FPS in the steady hotel scene
+with frame generation off and no logged device errors. The log recorded zero
+DLSS upscale evaluations and ambient lighting. The current launcher preserves
+saved F1 choices unless you pass `-IgnoreSavedSettings` for a controlled run.
+`-DryRun` prints the launch command.
+
+- `-RestoreWave64Shaders` enables `VICTORY_WAVE_PAIRS_ONE=1`. On 32-lane GPUs
+  this retries five identified reflection and projected decal compute programs
+  if their usual translation fails and their thread group is exactly 64
+  threads. The Windows SDK validator accepts all five translated shaders.
+  The changed translator creates a new cache namespace.
+- `VICTORY_DLSS_ORDERED_PLANES=1` gives DLSS Super Resolution the physical
+  camera planes and uses FidelityFX's finite or infinite depth convention.
+  Test it on the Series S upscaler path by adding
+  `--set VICTORY_DLSS_ORDERED_PLANES=1` to a Series S launch. Confirm the
+  effective mode and the camera planes in the DLSS evaluation log.
+
+Both renderer switches default off. Measure them independently on the same
+scene with frame generation off. Use `python tools/compare_fidelity_runs.py
+<baseline-run-directory> <candidate-run-directory>` with existing benchmark
+logs to compare rendered FPS, per-window frame-time tails, VRAM, device errors,
+and observed DLSS operation.
+
 ## Configure & Run
 
 Set `WHIPLASH_GAME_DIR`, `WHIPLASH_CACHE_DIR`, and `WHIPLASH_DATA_DIR` (or point

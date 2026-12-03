@@ -10,6 +10,7 @@ pub const KEYED: &[&str] = &[
     "VICTORY_NAN_METER",
     "VICTORY_NAN_ORIGIN",
     "VICTORY_NAN_GUARD",
+    "VICTORY_WAVE_PAIRS_ONE",
 ];
 
 #[cfg(test)]

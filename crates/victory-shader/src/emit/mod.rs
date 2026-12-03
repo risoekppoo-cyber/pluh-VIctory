@@ -790,23 +790,23 @@ fn emit_any(
     // A console wave64 compute program on a host of 32-lane waves that no form above gives
     // the host (it still asks for 64-lane waves, or does not translate): once more in the
     // paired form, each console wave run by one host wave (`paired`), strictly opt-in via
-    // `VICTORY_WAVE_PAIRS=1` or `VICTORY_PAIRED_ONLY=<hashes>` (OFF by default).
+    // the regular paired settings or the one-wave reflection and decal opt-in.
     let refused = match &r {
         Ok((_, wave)) => *wave == Some(64),
         Err(e) => matches!(e, ShaderError::Unsupported { .. }),
     };
-    if refused
-        && native.stage == HwStage::Cs
-        && native.wave64
-        && lower::host_max_wave() == 32
-        && pairs_on()
-        && pairs_for(c)
-    {
+    if refused && native.stage == HwStage::Cs && native.wave64 && lower::host_max_wave() == 32 {
+        let regular = pairs_on() && pairs_for(c);
+        let scoped = !regular && one_wave_pairs_for(native);
+        if !regular && !scoped {
+            return r.map(|(shader, _)| shader);
+        }
         let again = paired(c, native, p, io, res);
         if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+            let detail = if scoped { " (one console wave group)" } else { "" };
             match &again {
-                Ok((_, wave)) => eprintln!("WAVE64-RETRY paired lanes: wave {wave:?}"),
-                Err(e) => eprintln!("WAVE64-RETRY paired lanes: {e}"),
+                Ok((_, wave)) => eprintln!("WAVE64-RETRY paired lanes{detail}: wave {wave:?}"),
+                Err(e) => eprintln!("WAVE64-RETRY paired lanes{detail}: {e}"),
             }
         }
         if let Ok((shader, _)) = again {
@@ -1020,6 +1020,22 @@ fn pairs_on() -> bool {
         Some(v) if v == "1" => true,
         _ => !parse_paired_only(std::env::var("VICTORY_PAIRED_ONLY").ok().as_deref()).is_empty(),
     }
+}
+
+/// The audited reflection prepasses and decal classifiers each use one console wave per group,
+/// so paired lowering can run them without coordinating several waves. Keep this opt-in
+/// independent of the regular paired allowlist and leave all other programs on their usual path.
+fn one_wave_pairs_for(native: &NativeProgram) -> bool {
+    const PROGRAMS: [&str; 5] = [
+        "7168dd781ca7efb9", // Opaque reflection prepass.
+        "11276d0c8bbe180a", // Alpha reflection prepass.
+        "d2b169b82f67ec5b", // Water reflection prepass.
+        "1f1fbd86759b3da2", // Scalarized projected decal classification.
+        "b96880482a17f632", // Vectorized projected decal classification.
+    ];
+    switches::on("VICTORY_WAVE_PAIRS_ONE")
+        && matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64)
+        && CONTAINER_HASH.with_borrow(|hash| PROGRAMS.contains(&hash.as_str()))
 }
 
 /// Whether the paired form is tried before an approximate form that takes the program

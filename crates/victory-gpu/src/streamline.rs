@@ -10,6 +10,8 @@
 //!   ultraperformance) is the render scale the app patches the title's
 //!   renderer to; the DLSS mode follows the sizes the title then passes.
 //!   `VICTORY_DLSS_PRESET` (default, j, k, l, m) picks the model.
+//!   `VICTORY_DLSS_ORDERED_PLANES=1` translates FidelityFX's camera distances
+//!   and infinite-depth flag for DLSS Super Resolution.
 //! - `VICTORY_FRAMEGEN=1`: DLSS Frame Generation (2x) on our present. The
 //!   device's direct queue and the swap chain are made through Streamline's
 //!   proxies; every present tags the depth and motion vectors of the last
@@ -70,6 +72,8 @@ pub struct Asked {
     /// `VICTORY_DLSS_JITTER` and `VICTORY_DLSS_MV`: sign or scale fixes.
     pub jitter: [f32; 2],
     pub mvec: [f32; 2],
+    /// `VICTORY_DLSS_ORDERED_PLANES=1`: translate the camera's depth convention for DLSS SR.
+    ordered_planes: bool,
     /// `VICTORY_DLSS_REACTIVE=0`: the reactive mask is not given to DLSS.
     pub reactive: bool,
     /// `VICTORY_STREAMLINE_LOG=<folder>`: Streamline's own log there, verbose.
@@ -122,6 +126,7 @@ impl Asked {
             dir: var("VICTORY_STREAMLINE_DIR").map_or_else(|| PathBuf::from(DEFAULT_DIR), PathBuf::from),
             jitter: plan::pair(var("VICTORY_DLSS_JITTER").as_deref()),
             mvec: plan::pair(var("VICTORY_DLSS_MV").as_deref()),
+            ordered_planes: on("VICTORY_DLSS_ORDERED_PLANES"),
             reactive: var("VICTORY_DLSS_REACTIVE").is_none_or(|v| v.trim() != "0"),
             log_dir: var("VICTORY_STREAMLINE_LOG").filter(|v| !v.trim().is_empty() && v.trim() != "0").map(PathBuf::from),
             hudless: var("VICTORY_FRAMEGEN_HUDLESS").is_none_or(|v| v.trim() != "0"),
@@ -1503,8 +1508,8 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
             display_motion_vectors = camera.display_motion_vectors(),
             jitter = ?recorded.jitter,
             mvec_scale = ?recorded.mvec_scale,
-            near = camera.near,
-            far = camera.far,
+            near = recorded.near,
+            far = recorded.far,
             fov = camera.fov_y,
             formats = ?formats(&textures),
             evaluations = all,
@@ -1537,6 +1542,8 @@ struct Recorded {
     changed: bool,
     jitter: [f32; 2],
     mvec_scale: [f32; 2],
+    near: f32,
+    far: f32,
 }
 
 /// The DLSS evaluation of `textures` recorded into the open command list
@@ -1588,7 +1595,7 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     let changed = calls.last != Some((mode, camera.render, output));
     calls.last = Some((mode, camera.render, output));
     let token = frame_token(sl, id as u32).ok_or("no frame token")?;
-    let constants = camera.constants(plan.asked.jitter, plan.asked.mvec);
+    let constants = camera.dlss_constants(plan.asked.jitter, plan.asked.mvec, plan.asked.ordered_planes);
     // SAFETY: constants for this frame and viewport.
     let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
     if code != 0 {
@@ -1622,7 +1629,15 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     if let Some(began) = began {
         spent(T_UPSCALE, began);
     }
-    Ok(Recorded { mode, optimal: optimal_of_mode(mode), changed, jitter: constants.jitter_offset, mvec_scale: constants.mvec_scale })
+    Ok(Recorded {
+        mode,
+        optimal: optimal_of_mode(mode),
+        changed,
+        jitter: constants.jitter_offset,
+        mvec_scale: constants.mvec_scale,
+        near: constants.camera_near,
+        far: constants.camera_far,
+    })
 }
 
 /// The title's FidelityFX upscaler `context` is destroyed: what DLSS made
