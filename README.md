@@ -59,7 +59,14 @@ Both renderer switches default off. Measure them independently on the same
 scene with frame generation off. Use `python tools/compare_fidelity_runs.py
 <baseline-run-directory> <candidate-run-directory>` with existing benchmark
 logs to compare rendered FPS, per-window frame-time tails, VRAM, device errors,
-and observed DLSS operation.
+and observed DLSS operation. Use `--after-sec <baseline> <candidate>` to exclude
+startup compilation, with cutoffs measured from each process launch.
+
+On the RTX 5080 diagnostic build, the warmed 4K control ran at 30.2 median
+rendered FPS across ten comparable hotel samples with no logged device errors.
+The shader-enabled run reached D3D12 pipeline creation for all five recovered
+shaders before it ended during startup. Matched gameplay frame times and
+visual comparisons are still pending.
 
 ## Configure & Run
 
