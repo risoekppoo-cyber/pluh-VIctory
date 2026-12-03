@@ -1236,6 +1236,98 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_wider_element_in_the_xor_layout_is_refused_rather_than_guessed() {
+        // The ocean's height map above is 4 bytes per texel and is the one
+        // `_X` layout transcribed here (addrlib's
+        // GFX10_SW_64K_R_X_1xaa_RBPLUS_PATINFO, 4 bytes/element). A texture
+        // of the same mode and size with a wider element needs its own axis
+        // tables (a 64 KiB block holds 128x64 of them, not 128x128):
+        // `configure_render_xor` must leave those unaddressed, because a
+        // pattern scaled or guessed from the 4-byte one would put every
+        // texel where the console's reader does not look. This test is what
+        // to change when the tables land.
+        for bpe in [2u32, 8, 16] {
+            let desc = Desc {
+                dimension: Dimension::Tex2d,
+                width: 256,
+                height: 256,
+                depth: 1,
+                mips: 1,
+                element_bytes: bpe,
+                block: 1,
+                samples: 1,
+                swizzle: Swizzle::SW_64KB_R_X,
+            };
+            let mut layout = Layout::new(&desc).unwrap();
+            for cfg in [RenderPipeConfig::Pipes8Packers4, RenderPipeConfig::Pipes32Packers8] {
+                layout.configure_render_xor(cfg);
+            }
+            assert!(!layout.addressable(), "{bpe} bytes per texel");
+            let mut tiled = vec![0u8; layout.size as usize];
+            let linear = vec![0u8; 256 * 256 * bpe as usize];
+            let pitch = 256 * bpe as usize;
+            assert_eq!(layout.offset(0, 0, 0, 0), Err(Error::Unsupported), "{bpe} bytes per texel");
+            assert_eq!(layout.tile(&mut tiled, 0, 0, &linear, pitch, 0), Err(Error::Unsupported));
+        }
+    }
+
+    #[test]
+    fn the_copies_refuse_exactly_the_layouts_that_are_not_addressable() {
+        // `crate::texback` skips a copy back exactly when `addressable` is
+        // false, relying on `walk` (`tile`, `detile`) refusing no more and
+        // no less: a copy it made instead could only be dropped, and one it
+        // skipped could have landed. Pinned over every mode, element size
+        // and sample count a layout takes.
+        for swizzle in [
+            Swizzle::LINEAR,
+            Swizzle::SW_256B_S,
+            Swizzle::SW_256B_D,
+            Swizzle::SW_4KB_S,
+            Swizzle::SW_4KB_D,
+            Swizzle::SW_64KB_S,
+            Swizzle::SW_64KB_D,
+            Swizzle::SW_64KB_S_T,
+            Swizzle::SW_64KB_D_T,
+            Swizzle::SW_4KB_S_X,
+            Swizzle::SW_4KB_D_X,
+            Swizzle::SW_4KB_R_X,
+            Swizzle::SW_64KB_Z_X,
+            Swizzle::SW_64KB_S_X,
+            Swizzle::SW_64KB_D_X,
+            Swizzle::SW_64KB_R_X,
+        ] {
+            for samples in [1u32, 2, 4, 8] {
+                for bpe in [1u32, 2, 4, 8, 16] {
+                    let desc = Desc {
+                        dimension: Dimension::Tex2d,
+                        width: 64,
+                        height: 64,
+                        depth: 1,
+                        mips: 1,
+                        element_bytes: bpe,
+                        block: 1,
+                        samples,
+                        swizzle,
+                    };
+                    let Ok(layout) = Layout::new(&desc) else {
+                        continue;
+                    };
+                    let linear = vec![0u8; 64 * 64 * bpe as usize];
+                    let mut tiled = vec![0u8; layout.size as usize];
+                    let pitch = 64 * bpe as usize;
+                    let at = swizzle.0;
+                    assert_eq!(layout.offset(0, 0, 0, 0).is_ok(), layout.addressable(), "mode {at}, {samples}x, {bpe} bytes");
+                    assert_eq!(
+                        layout.tile(&mut tiled, 0, 0, &linear, pitch, 0).is_ok(),
+                        layout.addressable(),
+                        "mode {at}, {samples}x, {bpe} bytes"
+                    );
+                }
+            }
+        }
+    }
+
     fn desc(w: u32, h: u32, mips: u32, bpe: u32, swizzle: Swizzle) -> Desc {
         Desc {
             dimension: Dimension::Tex2d,

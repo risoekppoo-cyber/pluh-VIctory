@@ -242,12 +242,18 @@ impl Recording {
     }
 
     /// Translates what there is.
-    fn run(&self) {
+    fn run(&self, worker_id: usize) {
+        let rec_began = crate::draw::thin_split_on().then(std::time::Instant::now);
+        let mut rec_us = 0u64;
         loop {
             let (chunk, back) = {
                 let mut inner = held(&self.inner);
                 let Some(chunk) = inner.chunks.pop_front() else {
                     inner.scheduled = false;
+                    if rec_began.is_some() && rec_us > 0 {
+                        WORKER_US[worker_id.min(7)].fetch_add(rec_us, Relaxed);
+                        MAX_REC_US.fetch_max(rec_us, Relaxed);
+                    }
                     return;
                 };
                 if inner.back == 0 {
@@ -257,8 +263,10 @@ impl Recording {
             };
             let began = std::time::Instant::now();
             let (calls, closed) = translate(back, &chunk, || self.abandoned.load(Acquire));
+            let dt_us = began.elapsed().as_micros() as u64;
             STATS[0].fetch_add(calls, Relaxed);
-            STATS[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+            STATS[1].fetch_add(dt_us, Relaxed);
+            rec_us += dt_us;
             let mut inner = held(&self.inner);
             inner.kept.push(chunk);
             if closed {
@@ -341,7 +349,7 @@ fn start() {
                         }
                     }
                 };
-                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| recording.run())).is_err() {
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| recording.run(i))).is_err() {
                     crate::host::fail(format_args!("a thread that translates lists panicked"));
                 }
             }
@@ -383,6 +391,7 @@ pub(crate) fn line(frames: f64) {
         CHUNKS.swap(0, Relaxed) as f64 / frames,
         s[3]
     );
+    crate::draw::thin_split_line(frames);
 }
 
 #[inline]
@@ -754,12 +763,45 @@ extern "system" fn copy_texture_region_x(
     copy_texture_region(this, dst, x, y, z, src, source_box);
 }
 
+/// (`VICTORY_THIN_SPLIT=1`) Per-category nanosecond breakdown inside `list::thin::translate`:
+/// `[0] run_plain`, `[1] barrier`, `[2] state (vp/sc/blend/heaps/const/ib/vb/rt)`,
+/// `[3] reset_close`, `[4] clear_copy`, `[5] other (upload/ext/events)`.
+static OPS_SPLIT: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static WORKER_US: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+static MAX_REC_US: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn ops_split_line(frames: f64) {
+    if frames <= 0.0 {
+        return;
+    }
+    let ms = |i: usize| OPS_SPLIT[i].swap(0, Relaxed) as f64 / (frames * 1_000_000.0);
+    let wms = |i: usize| WORKER_US[i].swap(0, Relaxed) as f64 / (frames * 1_000.0);
+    let max_rec = MAX_REC_US.swap(0, Relaxed) as f64 / 1_000.0;
+    tracing::info!(
+        "thin ops per frame (VICTORY_THIN_SPLIT=1, all threads): run_plain {:.2} ms, barrier {:.2} ms, state {:.2} ms, reset_close {:.2} ms, clear_copy {:.2} ms, other {:.2} ms; workers [{:.1}, {:.1}, {:.1}, {:.1}] ms, max_rec {:.2} ms",
+        ms(0),
+        ms(1),
+        ms(2),
+        ms(3),
+        ms(4),
+        ms(5),
+        wms(0),
+        wms(1),
+        wms(2),
+        wms(3),
+        max_rec,
+    );
+}
+
 /// Makes the calls of a stream on `list`: how many, and whether the last one
 /// closed it. Once `left` says so only what must not be lost is done.
 fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool) {
     let (mut i, mut calls, mut closed) = (0, 0, false);
     let mut skip = left();
+    let split = crate::draw::thin_split_on();
+    let mut ops_ns = [0u64; 6];
     while i < stream.len() {
+        let t_op = split.then(std::time::Instant::now);
         let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
         let w = &stream[i + 1..i + 1 + len];
         i += 1 + len;
@@ -773,6 +815,9 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             // SAFETY: a list of ours.
             let uploads = unsafe { &(*list.cast::<List>()).uploads };
             held(uploads).push(block);
+            if let Some(t) = t_op {
+                ops_ns[5] += t.elapsed().as_nanos() as u64;
+            }
             continue;
         }
         if op == EXTERNAL {
@@ -782,43 +827,73 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             if !skip {
                 super::run_external(list, work);
             }
+            if let Some(t) = t_op {
+                ops_ns[5] += t.elapsed().as_nanos() as u64;
+            }
             continue;
         }
         if skip && op != CLOSE && op != RESET {
             continue;
         }
         if run_plain(op, list, w) {
+            if let Some(t) = t_op {
+                ops_ns[0] += t.elapsed().as_nanos() as u64;
+            }
             continue;
         }
         let n = w.first().map_or(0, |&n| n as usize);
-        match op {
+        let cat = match op {
             RESET => {
                 // (Only whether there is an allocator is looked at.)
                 let allocator: This = std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast();
                 super::reset(list, allocator, w[0] as This);
+                3
             }
             CLOSE => {
                 super::close(list);
                 closed = true;
+                3
             }
             BARRIER => {
                 super::barrier(list, n as u32, at_or(w, 1));
+                1
             }
-            BARRIER_GROUPS => super::barrier_groups(list, n as u32, std::ptr::null()),
-            VIEWPORTS => state::viewports(list, n as u32, at(w, 1, n)),
-            SCISSORS => state::scissors(list, n as u32, at(w, 1, n)),
-            BLEND_FACTOR => state::blend_factor(list, at(w, 1, n)),
-            HEAPS => state::heaps(list, n as u32, at(w, 1, n)),
+            BARRIER_GROUPS => {
+                super::barrier_groups(list, n as u32, std::ptr::null());
+                1
+            }
+            VIEWPORTS => {
+                state::viewports(list, n as u32, at(w, 1, n));
+                2
+            }
+            SCISSORS => {
+                state::scissors(list, n as u32, at(w, 1, n));
+                2
+            }
+            BLEND_FACTOR => {
+                state::blend_factor(list, at(w, 1, n));
+                2
+            }
+            HEAPS => {
+                state::heaps(list, n as u32, at(w, 1, n));
+                2
+            }
             COMPUTE_CONSTANTS => {
-                state::compute_constants(list, w[0] as u32, w[1] as u32, at(w, 2, w[1] as usize), (w[0] >> 32) as u32)
+                state::compute_constants(list, w[0] as u32, w[1] as u32, at(w, 2, w[1] as usize), (w[0] >> 32) as u32);
+                2
             }
             GRAPHICS_CONSTANTS => {
-                state::graphics_constants(list, w[0] as u32, w[1] as u32, at(w, 2, w[1] as usize), (w[0] >> 32) as u32)
+                state::graphics_constants(list, w[0] as u32, w[1] as u32, at(w, 2, w[1] as usize), (w[0] >> 32) as u32);
+                2
             }
-            INDEX_BUFFER => state::index_buffer(list, at(w, 1, n)),
+            INDEX_BUFFER => {
+                state::index_buffer(list, at(w, 1, n));
+                2
+            }
             VERTEX_BUFFERS => {
                 let views = if w[1] != 0 { at_or(w, 2) } else { std::ptr::null() };
                 state::vertex_buffers(list, w[0] as u32, (w[0] >> 32) as u32, views);
+                2
             }
             TARGETS => {
                 let mut handles = [0u64; 8];
@@ -830,6 +905,7 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
                 }
                 let depth = if w[2] != 0 { place(n) } else { 0 };
                 state::targets(list, n as u32, handles.as_ptr(), 0, &depth);
+                2
             }
             CLEAR_RTV => {
                 super::clear_rtv(
@@ -839,6 +915,7 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
                     n as u32,
                     at(w, 1 + RECORD + 2, n),
                 );
+                4
             }
             CLEAR_DSV => {
                 super::clear_dsv(
@@ -850,6 +927,7 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
                     n as u32,
                     at(w, 3 + RECORD, n),
                 );
+                4
             }
             COPY_TEXTURE => {
                 let step = size_of::<CopyLocation>().div_ceil(8);
@@ -863,11 +941,31 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
                     at_or(w, 2 + step),
                     at(w, 2 + 2 * step, boxed),
                 );
+                4
             }
-            SET_MARKER => super::title_marker(list, w[0] as u32, bytes_at(w, 2, w[1] as usize)),
-            BEGIN_EVENT => super::title_begin(list, w[0] as u32, bytes_at(w, 2, w[1] as usize)),
-            END_EVENT => super::end_event(list),
-            _ => {}
+            SET_MARKER => {
+                super::title_marker(list, w[0] as u32, bytes_at(w, 2, w[1] as usize));
+                5
+            }
+            BEGIN_EVENT => {
+                super::title_begin(list, w[0] as u32, bytes_at(w, 2, w[1] as usize));
+                5
+            }
+            END_EVENT => {
+                super::end_event(list);
+                5
+            }
+            _ => 5,
+        };
+        if let Some(t) = t_op {
+            ops_ns[cat] += t.elapsed().as_nanos() as u64;
+        }
+    }
+    if split {
+        for (slot, ns) in OPS_SPLIT.iter().zip(ops_ns) {
+            if ns > 0 {
+                slot.fetch_add(ns, Relaxed);
+            }
         }
     }
     (calls, closed)

@@ -89,6 +89,81 @@ enum RetireTarget {
 }
 
 static OWNED_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// Lock-free 4 MiB superblock reference counters (`64` x `64 KiB` blocks per
+/// superblock, folded modulo `4096` -> `16 KiB` L1-resident table). Allows
+/// `is_owned_block`, `any_in`, `demote_range`, `unowned_subranges`, and
+/// `is_demoted` to skip unowned/undemoted 4 MiB spans in one atomic load
+/// without touching shard RwLocks or HashMaps.
+const SUPER_SHIFT: usize = 6;
+const SUPER_BUCKETS: usize = 4096;
+static OWNED_SUPER: [std::sync::atomic::AtomicU32; SUPER_BUCKETS] =
+    [const { std::sync::atomic::AtomicU32::new(0) }; SUPER_BUCKETS];
+static DEMOTED_SUPER: [std::sync::atomic::AtomicU32; SUPER_BUCKETS] =
+    [const { std::sync::atomic::AtomicU32::new(0) }; SUPER_BUCKETS];
+
+#[inline]
+fn super_index(block: usize) -> usize {
+    (block >> SUPER_SHIFT) & (SUPER_BUCKETS - 1)
+}
+
+#[inline]
+fn super_owned_inc(block: usize) {
+    OWNED_SUPER[super_index(block)].fetch_add(1, Ordering::Release);
+}
+
+#[inline]
+fn super_owned_dec(block: usize) {
+    OWNED_SUPER[super_index(block)].fetch_sub(1, Ordering::Release);
+}
+
+/// Per-frame interval deduplication cache for `promote_declared`
+/// (`VICTORY_SUBMIT_FAST=1`): warmup only advances once per frame
+/// (`*last_frame != frame`), so merging covered `[first, last)` block intervals
+/// per `shadow_id` avoids rescanning overlapping sub-ranges across submissions.
+static PROMOTE_FRAME_SEEN: OnceLock<Mutex<(u64, HashMap<u64, Vec<(usize, usize)>>)>> = OnceLock::new();
+
+/// Computes the uncovered sub-intervals of `[first, last)` against sorted,
+/// disjoint `covered` and merges `[first, last)` into `covered`.
+fn take_uncovered_promote_intervals(
+    covered: &mut Vec<(usize, usize)>,
+    first: usize,
+    last: usize,
+) -> Vec<(usize, usize)> {
+    let mut uncovered = Vec::new();
+    let mut cur = first;
+    let idx = covered.partition_point(|&(_, b)| b < first);
+    let mut i = idx;
+    let mut merge_lo = first;
+    let mut merge_hi = last;
+    while i < covered.len() {
+        let (a, b) = covered[i];
+        if a > last {
+            break;
+        }
+        if a > cur {
+            uncovered.push((cur, a.min(last)));
+        }
+        if b > cur {
+            cur = b;
+        }
+        merge_lo = merge_lo.min(a);
+        merge_hi = merge_hi.max(b);
+        i += 1;
+    }
+    if cur < last {
+        uncovered.push((cur, last));
+    }
+    if !uncovered.is_empty() {
+        // Also merge with an immediately adjacent interval at `i` if `covered[i].0 == merge_hi`.
+        if i < covered.len() && covered[i].0 == merge_hi {
+            merge_hi = covered[i].1;
+            i += 1;
+        }
+        covered.splice(idx..i, std::iter::once((merge_lo, merge_hi)));
+    }
+    uncovered
+}
 static SHARD_TABLE: OnceLock<[Shard; SHARDS]> = OnceLock::new();
 static DEMOTED: OnceLock<[RwLock<HashSet<usize>>; SHARDS]> = OnceLock::new();
 /// Buffers (`shadow_id`) that tripped whole-buffer circuit-breaker and are
@@ -106,7 +181,7 @@ static BUFFER_TRIPPED_CHUNKS: OnceLock<Mutex<HashMap<u64, u32>>> = OnceLock::new
 static RETIRE_TARGETS: OnceLock<Mutex<Vec<RetireTarget>>> = OnceLock::new();
 static RETIRE_PENDING: AtomicUsize = AtomicUsize::new(0);
 /// Warmup table for watched/guarded blocks: `block -> (shadow_id, first_frame, last_checked_frame, initial_copied_at)`.
-static CANDIDATES: OnceLock<Mutex<HashMap<usize, (u64, u64, u64, u64)>>> = OnceLock::new();
+static CANDIDATES: OnceLock<Mutex<crate::fast::Map<usize, (u64, u64, u64, u64)>>> = OnceLock::new();
 /// Pre-allocated `64 KiB` scratch buffers so `demote_block` inside VEH avoids
 /// heap allocation (`vec![0u8; BLOCK]`) on the fault path.
 static VEH_SCRATCH: Mutex<Vec<Box<[u8; BLOCK]>>> = Mutex::new(Vec::new());
@@ -328,7 +403,7 @@ pub(crate) fn any_owned() -> bool {
 /// Returns `true` if `block` (`va / BLOCK`) is currently Class 2 GPU-owned.
 #[inline]
 pub(crate) fn is_owned_block(block: usize) -> bool {
-    if !any_owned() {
+    if !any_owned() || OWNED_SUPER[super_index(block)].load(Ordering::Acquire) == 0 {
         return false;
     }
     let shard = &shards()[shard_index(block)];
@@ -350,9 +425,19 @@ pub(crate) fn any_in(from: usize, to: usize) -> bool {
     }
     let first = from / BLOCK;
     let last = to.div_ceil(BLOCK);
-    for block in first..last {
-        if is_owned_block(block) {
-            return true;
+    let mut block = first;
+    while block < last {
+        let sb = block >> SUPER_SHIFT;
+        let sb_end = ((sb + 1) << SUPER_SHIFT).min(last);
+        if OWNED_SUPER[sb & (SUPER_BUCKETS - 1)].load(Ordering::Acquire) == 0 {
+            block = sb_end;
+            continue;
+        }
+        while block < sb_end {
+            if is_owned_block(block) {
+                return true;
+            }
+            block += 1;
         }
     }
     false
@@ -360,6 +445,9 @@ pub(crate) fn any_in(from: usize, to: usize) -> bool {
 
 #[inline]
 fn is_demoted(block: usize) -> bool {
+    if DEMOTED_SUPER[super_index(block)].load(Ordering::Acquire) == 0 {
+        return false;
+    }
     demoted_shards()[shard_index(block)]
         .read()
         .unwrap_or_else(|e| e.into_inner())
@@ -368,10 +456,13 @@ fn is_demoted(block: usize) -> bool {
 
 #[inline]
 fn mark_demoted(block: usize) {
-    demoted_shards()[shard_index(block)]
+    let inserted = demoted_shards()[shard_index(block)]
         .write()
         .unwrap_or_else(|e| e.into_inner())
         .insert(block);
+    if inserted {
+        DEMOTED_SUPER[super_index(block)].fetch_add(1, Ordering::Release);
+    }
 }
 
 #[inline]
@@ -379,7 +470,9 @@ fn clear_demoted(block: usize) {
     let mut set = demoted_shards()[shard_index(block)]
         .write()
         .unwrap_or_else(|e| e.into_inner());
-    set.remove(&block);
+    if set.remove(&block) {
+        DEMOTED_SUPER[super_index(block)].fetch_sub(1, Ordering::Release);
+    }
 }
 
 /// Records `pieces` GPU hash comparisons skipped because their `64 KiB` blocks
@@ -408,14 +501,13 @@ pub(crate) fn unowned_subranges(from: usize, to: usize) -> Vec<(usize, usize)> {
     let last = to.div_ceil(BLOCK);
     let mut out = Vec::new();
     let mut run: Option<(usize, usize)> = None;
-    for block in first..last {
-        let lo = (block * BLOCK).max(from);
-        let hi = ((block + 1) * BLOCK).min(to);
-        if is_owned_block(block) {
-            if let Some(r) = run.take() {
-                out.push(r);
-            }
-        } else {
+    let mut block = first;
+    while block < last {
+        let sb = block >> SUPER_SHIFT;
+        let sb_end = ((sb + 1) << SUPER_SHIFT).min(last);
+        if OWNED_SUPER[sb & (SUPER_BUCKETS - 1)].load(Ordering::Acquire) == 0 {
+            let lo = (block * BLOCK).max(from);
+            let hi = (sb_end * BLOCK).min(to);
             match &mut run {
                 Some((_, end)) if *end == lo => *end = hi,
                 Some(r) => {
@@ -424,6 +516,27 @@ pub(crate) fn unowned_subranges(from: usize, to: usize) -> Vec<(usize, usize)> {
                 }
                 None => run = Some((lo, hi)),
             }
+            block = sb_end;
+            continue;
+        }
+        while block < sb_end {
+            let lo = (block * BLOCK).max(from);
+            let hi = ((block + 1) * BLOCK).min(to);
+            if is_owned_block(block) {
+                if let Some(r) = run.take() {
+                    out.push(r);
+                }
+            } else {
+                match &mut run {
+                    Some((_, end)) if *end == lo => *end = hi,
+                    Some(r) => {
+                        out.push(*r);
+                        *r = (lo, hi);
+                    }
+                    None => run = Some((lo, hi)),
+                }
+            }
+            block += 1;
         }
     }
     if let Some(r) = run {
@@ -484,51 +597,128 @@ fn promote_range_inner_with_warmup(shadow: &Arc<Shadow>, from: usize, to: usize,
     }
     let subregion = len_u64 > SUBREGION_MIN_BYTES;
     let frame = crate::frame::current();
+    let fast = crate::host::submit_fast();
+    let intervals: Vec<(usize, usize)> = if warmup && fast {
+        // Scan each shadow's declared ranges at most once per 16-frame epoch
+        // (~0.4s at 40 FPS), eliminating steady-state per-frame promotion overhead
+        // while still promoting newly quiet GPU buffers cleanly.
+        let epoch = frame >> 4;
+        let mut seen = PROMOTE_FRAME_SEEN
+            .get_or_init(|| Mutex::new((u64::MAX, HashMap::new())))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if seen.0 != epoch {
+            seen.0 = epoch;
+            seen.1.clear();
+        }
+        let covered = seen.1.entry(shadow_id).or_default();
+        let uncovered = take_uncovered_promote_intervals(covered, first, last);
+        if uncovered.is_empty() {
+            return;
+        }
+        uncovered
+    } else {
+        vec![(first, last)]
+    };
     // Pre-filter watched/guarded warmup blocks under ONE `CANDIDATES` lock
     // instead of locking per block (~50k/frame), resetting any block whose
     // `copied_at` advanced due to an intervening CPU write during warmup.
     let ready_blocks: Vec<(usize, u64)> = if warmup {
         let mut cands = CANDIDATES
-            .get_or_init(|| Mutex::new(HashMap::new()))
+            .get_or_init(|| Mutex::new(crate::fast::Map::default()))
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let mut ready = Vec::new();
-        for block in first..last {
-            let va = block * BLOCK;
-            if is_owned_block(block)
-                || is_demoted(block)
-                || (subregion && is_chunk_demoted(shadow_id, ((va - start) / CIRCUIT_CHUNK) as u32))
-            {
-                continue;
-            }
-            let copied_at = shadow.copied_at_piece(va);
-            if copied_at == 0 {
-                continue;
-            }
-            let page_at = shadow.page_copied_at(va);
-            let mut promote_now = false;
-            match cands.get_mut(&block) {
-                Some(&mut (sid, ref mut first_frame, ref mut last_frame, ref mut init_page_at))
-                    if sid == shadow_id =>
-                {
-                    if *init_page_at != page_at {
-                        *first_frame = frame;
-                        *last_frame = frame;
-                        *init_page_at = page_at;
-                    } else if *last_frame != frame {
-                        *last_frame = frame;
-                        if frame >= first_frame.saturating_add(WATCHED_WARMUP_FRAMES) {
-                            promote_now = true;
+        if fast {
+            for (uf, ul) in intervals {
+                let mut cur = uf;
+                while cur < ul {
+                    let mut seg_end = ul;
+                    if subregion {
+                        let va = cur * BLOCK;
+                        let chunk = ((va - start) / CIRCUIT_CHUNK) as u32;
+                        let chunk_end_va = start + (chunk as usize + 1) * CIRCUIT_CHUNK;
+                        seg_end = ul.min(chunk_end_va / BLOCK).max(cur + 1);
+                        if is_chunk_demoted(shadow_id, chunk) {
+                            cur = seg_end;
+                            continue;
                         }
                     }
-                }
-                _ => {
-                    cands.insert(block, (shadow_id, frame, frame, page_at));
+                    shadow.for_each_copied_piece(
+                        cur,
+                        seg_end,
+                        |block| is_owned_block(block) || is_demoted(block),
+                        |block, copied_at, page_at| {
+                            if copied_at == 0 {
+                                return;
+                            }
+                            let mut promote_now = false;
+                            match cands.get_mut(&block) {
+                                Some(&mut (sid, ref mut first_frame, ref mut last_frame, ref mut init_page_at))
+                                    if sid == shadow_id =>
+                                {
+                                    if *init_page_at != page_at {
+                                        *first_frame = frame;
+                                        *last_frame = frame;
+                                        *init_page_at = page_at;
+                                    } else if frame > *last_frame {
+                                        *last_frame = frame;
+                                        if frame >= first_frame.saturating_add(WATCHED_WARMUP_FRAMES) {
+                                            promote_now = true;
+                                        }
+                                    }
+                                }
+                                _ => {
+                                    cands.insert(block, (shadow_id, frame, frame, page_at));
+                                }
+                            }
+                            if promote_now {
+                                cands.remove(&block);
+                                ready.push((block, copied_at));
+                            }
+                        },
+                    );
+                    cur = seg_end;
                 }
             }
-            if promote_now {
-                cands.remove(&block);
-                ready.push((block, copied_at));
+        } else {
+            for block in first..last {
+                let va = block * BLOCK;
+                if is_owned_block(block)
+                    || is_demoted(block)
+                    || (subregion && is_chunk_demoted(shadow_id, ((va - start) / CIRCUIT_CHUNK) as u32))
+                {
+                    continue;
+                }
+                let copied_at = shadow.copied_at_piece(va);
+                if copied_at == 0 {
+                    continue;
+                }
+                let page_at = shadow.page_copied_at(va);
+                let mut promote_now = false;
+                match cands.get_mut(&block) {
+                    Some(&mut (sid, ref mut first_frame, ref mut last_frame, ref mut init_page_at))
+                        if sid == shadow_id =>
+                    {
+                        if *init_page_at != page_at {
+                            *first_frame = frame;
+                            *last_frame = frame;
+                            *init_page_at = page_at;
+                        } else if *last_frame != frame {
+                            *last_frame = frame;
+                            if frame >= first_frame.saturating_add(WATCHED_WARMUP_FRAMES) {
+                                promote_now = true;
+                            }
+                        }
+                    }
+                    _ => {
+                        cands.insert(block, (shadow_id, frame, frame, page_at));
+                    }
+                }
+                if promote_now {
+                    cands.remove(&block);
+                    ready.push((block, copied_at));
+                }
             }
         }
         ready
@@ -549,6 +739,11 @@ fn promote_range_inner_with_warmup(shadow: &Arc<Shadow>, from: usize, to: usize,
         }
         ready
     };
+    // (`VICTORY_SUBMIT_FAST=1`) Blocks rejected by alias/ro/unpublished/commit
+    // checks get a cooldown in `CANDIDATES` instead of being removed and
+    // retrying `VirtualQuery` + `has_aliases` every 2 frames forever.
+    const PROMOTE_REJECT_BACKOFF: u64 = 300;
+    let mut rejected: Vec<(usize, u64)> = Vec::new();
     for (block, copied_at) in ready_blocks {
         let va = block * BLOCK;
         let chunk = ((va - start) / CIRCUIT_CHUNK) as u32;
@@ -556,11 +751,17 @@ fn promote_range_inner_with_warmup(shadow: &Arc<Shadow>, from: usize, to: usize,
             continue;
         }
         if crate::gpu_ro::enabled() && crate::gpu_ro::overlaps(va, va + BLOCK) {
+            if warmup && fast {
+                rejected.push((block, shadow.page_copied_at(va)));
+            }
             continue;
         }
         // Only protect non-aliased mappings so no secondary VA can bypass PAGE_NOACCESS
         // (including physical pages mapped in more than `watch::MANY_VIEWS` views).
         if crate::inplace::has_aliases(va, va + BLOCK) {
+            if warmup && fast {
+                rejected.push((block, shadow.page_copied_at(va)));
+            }
             continue;
         }
         // For guarded view memory, require the block to already be published
@@ -571,6 +772,9 @@ fn promote_range_inner_with_warmup(shadow: &Arc<Shadow>, from: usize, to: usize,
             if !crate::watch::is_published_block(block)
                 || crate::watch::block_written_since(block, copied_at) == Some(true)
             {
+                if warmup && fast {
+                    rejected.push((block, shadow.page_copied_at(va)));
+                }
                 continue;
             }
         } else if watched && crate::watch::block_written_since(block, copied_at) == Some(true) {
@@ -578,6 +782,9 @@ fn promote_range_inner_with_warmup(shadow: &Arc<Shadow>, from: usize, to: usize,
             continue;
         }
         let Some(old_protect) = verify_commit_rw(va, BLOCK) else {
+            if warmup && fast {
+                rejected.push((block, shadow.page_copied_at(va)));
+            }
             continue;
         };
         if !guarded {
@@ -605,6 +812,7 @@ fn promote_range_inner_with_warmup(shadow: &Arc<Shadow>, from: usize, to: usize,
                 continue;
             }
             map.insert(block, entry.clone());
+            super_owned_inc(block);
             shard.count.fetch_add(1, Ordering::Release);
             OWNED_COUNT.fetch_add(1, Ordering::Release);
             shadow.add_owned_blocks(1);
@@ -613,6 +821,7 @@ fn promote_range_inner_with_warmup(shadow: &Arc<Shadow>, from: usize, to: usize,
             {
                 let mut map = shard.entries.write().unwrap_or_else(|e| e.into_inner());
                 if map.remove(&block).is_some() {
+                    super_owned_dec(block);
                     shard.count.fetch_sub(1, Ordering::Release);
                     OWNED_COUNT.fetch_sub(1, Ordering::Release);
                     shadow.sub_owned_blocks(1);
@@ -641,6 +850,7 @@ fn promote_range_inner_with_warmup(shadow: &Arc<Shadow>, from: usize, to: usize,
             {
                 let mut map = shard.entries.write().unwrap_or_else(|e| e.into_inner());
                 if map.remove(&block).is_some() {
+                    super_owned_dec(block);
                     shard.count.fetch_sub(1, Ordering::Release);
                     OWNED_COUNT.fetch_sub(1, Ordering::Release);
                     shadow.sub_owned_blocks(1);
@@ -656,6 +866,16 @@ fn promote_range_inner_with_warmup(shadow: &Arc<Shadow>, from: usize, to: usize,
             crate::watch::release_guard_block(block);
         }
         STATS[0].fetch_add(1, Ordering::Relaxed);
+    }
+    if !rejected.is_empty() {
+        let mut cands = CANDIDATES
+            .get_or_init(|| Mutex::new(crate::fast::Map::default()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let retry_at = frame.saturating_add(PROMOTE_REJECT_BACKOFF);
+        for (block, page_at) in rejected {
+            cands.insert(block, (shadow_id, retry_at, retry_at, page_at));
+        }
     }
 }
 
@@ -686,10 +906,20 @@ pub(crate) fn demote_range(at: usize, len: usize, reason: &'static str) {
     }
     let first = at / BLOCK;
     let last = at.saturating_add(len).div_ceil(BLOCK);
-    for block in first..last {
-        if is_owned_block(block) {
-            STATS[5].fetch_add(1, Ordering::Relaxed);
-            demote_block(block, false, reason, 0);
+    let mut block = first;
+    while block < last {
+        let sb = block >> SUPER_SHIFT;
+        let sb_end = ((sb + 1) << SUPER_SHIFT).min(last);
+        if OWNED_SUPER[sb & (SUPER_BUCKETS - 1)].load(Ordering::Acquire) == 0 {
+            block = sb_end;
+            continue;
+        }
+        while block < sb_end {
+            if is_owned_block(block) {
+                STATS[5].fetch_add(1, Ordering::Relaxed);
+                demote_block(block, false, reason, 0);
+            }
+            block += 1;
         }
     }
 }
@@ -738,6 +968,7 @@ pub(crate) fn forget_range(at: usize, len: usize) {
             let mut map = shard.entries.write().unwrap_or_else(|e| e.into_inner());
             let r = map.remove(&block);
             if r.is_some() {
+                super_owned_dec(block);
                 shard.count.fetch_sub(1, Ordering::Release);
                 OWNED_COUNT.fetch_sub(1, Ordering::Release);
             }
@@ -804,6 +1035,7 @@ pub(crate) fn forget_shadow(shadow_id: u64, start: u64, len: u64) {
             if map.get(&block).is_some_and(|e| e.shadow_id == shadow_id) {
                 let r = map.remove(&block);
                 if r.is_some() {
+                    super_owned_dec(block);
                     shard.count.fetch_sub(1, Ordering::Release);
                     OWNED_COUNT.fetch_sub(1, Ordering::Release);
                 }
@@ -918,6 +1150,7 @@ pub(crate) fn drain_retired_buffers() {
                     map.remove(block).is_some()
                 };
                 if removed {
+                    super_owned_dec(*block);
                     shard.count.fetch_sub(1, Ordering::Release);
                     OWNED_COUNT.fetch_sub(1, Ordering::Release);
                     demoted_blocks += 1;
@@ -954,6 +1187,7 @@ pub(crate) fn drain_retired_buffers() {
                 restore_rw_if_committed(block * BLOCK, BLOCK, entry.old_protect);
                 let shard = &shards()[shard_index(*block)];
                 if shard.entries.write().unwrap_or_else(|e| e.into_inner()).remove(block).is_some() {
+                    super_owned_dec(*block);
                     shard.count.fetch_sub(1, Ordering::Release);
                     OWNED_COUNT.fetch_sub(1, Ordering::Release);
                 }
@@ -1038,6 +1272,7 @@ fn demote_block(block: usize, is_write: bool, reason: &'static str, rip: usize) 
     {
         let mut map = shard.entries.write().unwrap_or_else(|e| e.into_inner());
         if map.remove(&block).is_some() {
+            super_owned_dec(block);
             shard.count.fetch_sub(1, Ordering::Release);
             OWNED_COUNT.fetch_sub(1, Ordering::Release);
             if let Some(ref shadow) = upgraded_shadow {
@@ -1202,6 +1437,7 @@ mod tests {
                 cv: Condvar::new(),
             });
             shard.entries.write().unwrap().insert(b, entry);
+            super_owned_inc(b);
             shard.count.fetch_add(1, Ordering::Release);
             OWNED_COUNT.fetch_add(1, Ordering::Release);
         }
@@ -1743,5 +1979,27 @@ mod tests {
         promote_range_inner(&shadow, va1, va2 + BLOCK);
         assert!(!is_owned_block(b1), "> MANY_VIEWS aliased block must NEVER promote to PAGE_NOACCESS");
         assert!(is_owned_block(b2), "unaliased sibling block must still promote cleanly");
+    }
+
+    #[test]
+    fn promote_interval_dedup_merges_and_subtracts_correctly() {
+        let mut covered = Vec::new();
+        assert_eq!(take_uncovered_promote_intervals(&mut covered, 10, 20), vec![(10, 20)]);
+        assert_eq!(covered, vec![(10, 20)]);
+        // Fully covered sub-range returns empty.
+        assert_eq!(take_uncovered_promote_intervals(&mut covered, 12, 18), vec![]);
+        assert_eq!(covered, vec![(10, 20)]);
+        // Adjacent right merges cleanly.
+        assert_eq!(take_uncovered_promote_intervals(&mut covered, 20, 30), vec![(20, 30)]);
+        assert_eq!(covered, vec![(10, 30)]);
+        // Disjoint interval stays sorted.
+        assert_eq!(take_uncovered_promote_intervals(&mut covered, 50, 60), vec![(50, 60)]);
+        assert_eq!(covered, vec![(10, 30), (50, 60)]);
+        // Bridging interval yields only the uncovered holes and merges all into one.
+        assert_eq!(
+            take_uncovered_promote_intervals(&mut covered, 5, 70),
+            vec![(5, 10), (30, 50), (60, 70)]
+        );
+        assert_eq!(covered, vec![(5, 70)]);
     }
 }

@@ -103,6 +103,11 @@ pub(super) trait Work: Send {
     fn raises(&self) -> bool {
         true
     }
+    /// (`VICTORY_SUBMIT_SPLIT=1`) Diagnostic bucket for what this item waits on
+    /// when it blocks `Lane::serve`: `3=lists, 4=fence, 5=value, 6=present, 0=other`.
+    fn wait_kind(&self) -> usize {
+        0
+    }
     /// Told just before [`Work::go`] of a submission: the highest mark of
     /// what it is made of and of the waits its queue went past.
     fn marked(&mut self, _mark: u64) {}
@@ -266,17 +271,38 @@ impl<W: Work> Lane<W> {
     /// Looks at the line for as long as the process runs.
     fn serve(&self) -> ! {
         loop {
+            let split = crate::host::submit_split_on();
             let (asked, limit) = {
                 let mut state = self.lock();
                 while state.asked == state.served {
                     if state.items.is_empty() {
+                        let t = split.then(Instant::now);
                         state = self.work.wait(state).unwrap_or_else(|e| e.into_inner());
+                        if let Some(t) = t {
+                            LANE_SPLIT[0].fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
+                        }
                     } else {
+                        let kind = if split {
+                            state.items.front().map_or(0, |e| e.what.wait_kind())
+                        } else {
+                            0
+                        };
+                        let t = split.then(Instant::now);
                         // It stands at something the CPU may write without
                         // a call of ours.
                         let (back, out) =
                             self.work.wait_timeout(state, Duration::from_millis(1)).unwrap_or_else(|e| e.into_inner());
                         state = back;
+                        if let Some(t) = t {
+                            let ns = t.elapsed().as_nanos() as u64;
+                            LANE_SPLIT[1].fetch_add(ns, Relaxed);
+                            if (3..=6).contains(&kind) {
+                                LANE_SPLIT[kind].fetch_add(ns, Relaxed);
+                            }
+                            if out.timed_out() {
+                                LANE_SPLIT[2].fetch_add(1, Relaxed);
+                            }
+                        }
                         if out.timed_out() {
                             break;
                         }
@@ -478,6 +504,16 @@ enum Ask {
 
 impl Work for Job {
     type Ask = Ask;
+
+    fn wait_kind(&self) -> usize {
+        match self {
+            Job::Lists(..) => 3,
+            Job::Wait(..) => 4,
+            Job::Value(..) => 5,
+            Job::Present(..) => 6,
+            _ => 0,
+        }
+    }
 
     fn ask(&self) -> Option<Ask> {
         match self {
@@ -717,6 +753,9 @@ static QUEUED: AtomicU64 = AtomicU64::new(0);
 /// not met at a present; parts joined; what our thread spent taking the
 /// lists of submissions whose translation was done out of the line.
 static STATS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+/// (`VICTORY_SUBMIT_SPLIT=1`) Where `victory-submit` waits when not in `BUSY`:
+/// `[0] empty_ns`, `[1] blocked_ns`, `[2] timeouts`, `[3] lists_ns`, `[4] fence_ns`, `[5] value_ns`, `[6] present_ns`.
+static LANE_SPLIT: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 const RUNS: usize = 0;
 const PRESENTS: usize = 1;
 const DEPTH: usize = 2;
@@ -974,6 +1013,20 @@ pub(super) fn line(frames: f64) {
         s[FORCED] / frames,
         s[JOINED] / frames
     );
+    if crate::host::submit_split_on() {
+        let ls = [0, 1, 2, 3, 4, 5, 6].map(|i| LANE_SPLIT[i].swap(0, Relaxed));
+        let lms = |i: usize| ls[i] as f64 / (1_000_000.0 * frames);
+        tracing::info!(
+            "submit lane waits (VICTORY_SUBMIT_SPLIT=1): empty {:.2} ms, blocked {:.2} ms ({:.1} timeouts/f: lists {:.2}, fence {:.2}, value {:.2}, present {:.2} ms)",
+            lms(0),
+            lms(1),
+            ls[2] as f64 / frames,
+            lms(3),
+            lms(4),
+            lms(5),
+            lms(6),
+        );
+    }
 }
 
 #[cfg(test)]

@@ -19,6 +19,12 @@
 //! what the list's last write left; a title read in between sees the frame
 //! before, as it would before the console's GPU has run.
 //!
+//! A texture of one of those kinds whose console layout this fork cannot
+//! address (`Layout::addressable`: the pipe and bank XOR modes have no table
+//! but the one `configure_render_xor` fits) is not copied back at all: the
+//! copy could only be dropped, and its bytes are named once
+//! ([`unaddressable`]) instead.
+//!
 //! Read-back buffers up to 16 MiB are kept in a power-of-two spare pool
 //! ([`read_back_buffer`]), capped at 64 MiB on 32 GiB hosts (256 MiB otherwise,
 //! `VICTORY_READBACK_POOL_MB`) and trimmed under host memory pressure
@@ -121,16 +127,69 @@ pub(crate) struct Target {
 
 impl Target {
     pub(crate) fn new(resource: This) -> Option<Self> {
+        // (Not held across the copy below: `title_memory_reading` says it is
+        // not to be taken twice by one thread, and a making reads title
+        // memory too.)
+        let (layout, at, size) = {
+            let _mapping = crate::watch::title_memory_reading();
+            crate::resource::title_texture(resource)?
+        };
+        // A layout no addressing is known for cannot be tiled back: `walk`
+        // refuses exactly what `addressable` refuses, so a copy would only
+        // buy a read-back, a stall to map it, and a read of the whole
+        // allocation that the tiling throws away. Nothing is copied back
+        // instead, and the kind is named once ([unaddressable]).
+        if !layout.addressable() {
+            unaddressable(&layout);
+            return None;
+        }
         // Keep the host copy independently of the title's resource lifetime.
         let copy = crate::resource::host_copy(resource)?;
-        let _mapping = crate::watch::title_memory_reading();
-        let (layout, at, size) = crate::resource::title_texture(resource)?;
         let end = at.checked_add(size).filter(|&end| at != 0 && end > at)?;
         let ticket = track(resource as usize, at, end);
         Some(Self { copy, layout, ticket })
     }
 
     pub(crate) fn owner(&self) -> usize { self.ticket.owner }
+}
+
+/// Says once per kind that a texture shaders write cannot be copied back:
+/// its console layout is one no addressing is written for here (the pipe and
+/// bank XOR modes `_X` and `_T`, or MSAA), so `Layout::offset` refuses
+/// every texel and nothing this code tiles could ever reach title memory.
+///
+/// Named rather than silent because this is where a missing layout shows
+/// itself, and the title's own CPU reads of such a texture see stale memory.
+/// Only the console's 256x256 32-bit `_X` plane is addressed today
+/// (`Layout::configure_render_xor`): the other kinds `VICTORY_TEXTURE_BACK`
+/// names have no table of their own here, so this line is what names one of
+/// them rather than dropping its bytes in silence.
+fn unaddressable(layout: &victory_formats::texture::Layout) {
+    /// Kinds said so far: enough to cover the handful `VICTORY_TEXTURE_BACK`
+    /// names, and a bound on a title with many.
+    static SAID: Mutex<Vec<(u32, u32, u32, u32, u32, u32, u64)>> = Mutex::new(Vec::new());
+    let d = &layout.desc;
+    let kind = (d.width, d.height, d.element_bytes, d.block, d.samples, d.swizzle.0, layout.size);
+    let first = {
+        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+        if said.contains(&kind) || said.len() >= 16 {
+            false
+        } else {
+            said.push(kind);
+            true
+        }
+    };
+    if first {
+        tracing::warn!(
+            width = d.width,
+            height = d.height,
+            element_bytes = d.element_bytes,
+            swizzle = d.swizzle.0,
+            samples = d.samples,
+            bytes = layout.size,
+            "a texture shaders write has a console layout this build cannot address: its bytes cannot be copied back into title memory"
+        );
+    }
 }
 
 /// A read-back buffer nothing holds.

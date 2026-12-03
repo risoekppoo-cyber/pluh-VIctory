@@ -1526,17 +1526,6 @@ fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> Vec<u8> {
     unsafe { std::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) }.to_vec()
 }
 
-/// Reuse a host root signature whose serialized form matches one already
-/// made in this process (`VICTORY_ROOT_SIGNATURE_CACHE=0` takes the old
-/// path, which makes a fresh root signature every time). D3D12 root
-/// signatures are immutable and identified by their serialized description,
-/// so reusing the object is semantically identical; the cache saves the
-/// driver work of creating a duplicate.
-fn root_signature_cache_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_ROOT_SIGNATURE_CACHE").is_none_or(|v| v != "0"))
-}
-
 fn root_signature(
     device: &ID3D12Device,
     params: &[D3D12_ROOT_PARAMETER1],
@@ -1549,26 +1538,29 @@ fn root_signature(
         D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
     };
     let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
-        Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+        Version: windows::Win32::Graphics::Direct3D12::D3D_ROOT_SIGNATURE_VERSION_1_1,
         Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
             Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
                 NumParameters: params.len() as u32,
                 pParameters: params.as_ptr(),
                 NumStaticSamplers: samplers.len() as u32,
                 pStaticSamplers: samplers.as_ptr(),
-                Flags: input,
+                Flags: input
+                    | D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+                    | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED,
             },
         },
     };
-    // SAFETY: the description points at live slices/strings.
+    // SAFETY: the description points at live arrays; the blob is read in
+    // full before it is released.
     unsafe {
         let mut blob: Option<ID3DBlob> = None;
         let mut error: Option<ID3DBlob> = None;
         if let Err(e) = D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut error)) {
-            if let Some(blob) = error {
+            if let Some(error) = error {
                 let text = std::slice::from_raw_parts(
-                    blob.GetBufferPointer().cast::<u8>(),
-                    blob.GetBufferSize(),
+                    error.GetBufferPointer().cast::<u8>(),
+                    error.GetBufferSize(),
                 );
                 tracing::warn!("root signature: {}", String::from_utf8_lossy(text));
             }
@@ -1577,24 +1569,7 @@ fn root_signature(
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
         let bytes =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-        let bytes_vec = bytes.to_vec();
-        if root_signature_cache_on() {
-            static CACHE: std::sync::OnceLock<
-                std::sync::Mutex<std::collections::HashMap<Vec<u8>, ID3D12RootSignature>>,
-            > = std::sync::OnceLock::new();
-            let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-            if let Ok(guard) = cache.lock() {
-                if let Some(root) = guard.get(&bytes_vec) {
-                    return Ok((root.clone(), bytes_vec));
-                }
-            }
-            let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
-            if let Ok(mut guard) = cache.lock() {
-                guard.entry(bytes_vec.clone()).or_insert_with(|| root.clone());
-            }
-            return Ok((root, bytes_vec));
-        }
-        Ok((device.CreateRootSignature(0, bytes)?, bytes_vec))
+        Ok((device.CreateRootSignature(0, bytes)?, bytes.to_vec()))
     }
 }
 

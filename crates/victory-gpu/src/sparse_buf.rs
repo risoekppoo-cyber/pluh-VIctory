@@ -283,6 +283,14 @@ pub(crate) fn reclaim_now_for_test() -> u64 {
     reclaim_inner(u64::MAX, true, true)
 }
 
+/// Serializes unit tests that inspect process-global sparse tile/commit counters
+/// (`MAPPED_BYTES`, `POOL`, `STATS`) so parallel test threads cannot race on them.
+#[cfg(test)]
+pub(crate) fn lock_for_test() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn reclaim_inner(now_ms: u64, force_ready: bool, drop_last_empty: bool) -> u64 {
     let mut ready = Vec::new();
     {
@@ -947,6 +955,7 @@ mod tests {
 
     #[test]
     fn sparse_mirror_commits_only_touched_64k_pages_and_zero_initializes() {
+        let _sparse_lock = lock_for_test();
         let before = cpu_commit_bytes();
         let mirror = SparseMirror::new(12 << 20).expect("reserve 12 MiB");
         assert_eq!(mirror.committed_bytes(), 0);
@@ -978,6 +987,7 @@ mod tests {
 
     #[test]
     fn reserved_buffer_maps_64k_tiles_copies_reads_in_compute_and_returns_heap() {
+        let _sparse_lock = lock_for_test();
         let Some(host) = host() else {
             eprintln!("no D3D12 device; skipping hardware sparse buffer test");
             return;
@@ -1140,6 +1150,7 @@ mod tests {
 
     #[test]
     fn newly_mapped_recycled_tile_uploads_full_64k_zero_padded_mirror_with_no_stale_bytes() {
+        let _sparse_lock = lock_for_test();
         let Some(host) = host() else {
             return;
         };

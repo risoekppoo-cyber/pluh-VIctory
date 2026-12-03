@@ -617,6 +617,9 @@ fn cover_in(views: &BTreeMap<usize, (usize, usize, u64)>, at: usize, len: usize)
     };
     let first = (section, offset + (at - base) as u64);
     let (mut reached, mut one) = (base + bytes, true);
+    if reached < end && (crate::host::submit_fast() || crate::asked_for!("VICTORY_VIEW_WALK")) {
+        return cover_tail(views, at, end, first, reached);
+    }
     while reached < end {
         let Some(&(bytes, s, o)) = views.get(&reached) else {
             return Cover::Holes;
@@ -625,6 +628,32 @@ fn cover_in(views: &BTreeMap<usize, (usize, usize, u64)>, at: usize, len: usize)
         reached += bytes;
     }
     if one { Cover::Run(first.0, first.1) } else { Cover::Scattered }
+}
+
+/// Continue from the first uncovered byte with one BTreeMap cursor instead of
+/// repeated `views.get(&reached)` tree traversals.
+fn cover_tail(
+    views: &BTreeMap<usize, (usize, usize, u64)>,
+    at: usize,
+    end: usize,
+    first: (usize, u64),
+    mut reached: usize,
+) -> Cover {
+    let mut one = true;
+    for (&base, &(bytes, section, offset)) in views.range(reached..) {
+        if base < reached {
+            continue;
+        }
+        if base != reached || bytes == 0 {
+            break;
+        }
+        one &= section == first.0 && offset == first.1 + (base - at) as u64;
+        reached += bytes;
+        if reached >= end {
+            return if one { Cover::Run(first.0, first.1) } else { Cover::Scattered };
+        }
+    }
+    Cover::Holes
 }
 
 /// [`Cover`] of `[at, at + len)` by the title's views as they are now.

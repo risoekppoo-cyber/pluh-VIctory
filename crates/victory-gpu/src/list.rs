@@ -817,10 +817,13 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     }
     let _called = crate::timeline::span("the title's list Reset");
     // A wait recorded and never submitted goes with the recording.
-    VALUE_WAITS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .retain(|&(list, _)| list != this as usize);
+    if VALUE_WAITS_NONEMPTY.load(std::sync::atomic::Ordering::Acquire) {
+        let mut waits = VALUE_WAITS.lock().unwrap_or_else(|e| e.into_inner());
+        waits.retain(|&(list, _)| list != this as usize);
+        if waits.is_empty() {
+            VALUE_WAITS_NONEMPTY.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
     // Every submission of the list has run (submissions are waited for).
     // SAFETY: the title passes one of our lists.
     let uploads = unsafe { &(*this.cast::<List>()).uploads };
@@ -2258,6 +2261,7 @@ impl ValueWait {
 
 /// The waits lists recorded since their last reset, by list.
 static VALUE_WAITS: std::sync::Mutex<Vec<(usize, ValueWait)>> = std::sync::Mutex::new(Vec::new());
+static VALUE_WAITS_NONEMPTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The waits of the submitted `lists` that are not met yet (taken from
 /// them): what the console's GPU would stop at. The title orders work
@@ -2268,6 +2272,9 @@ static VALUE_WAITS: std::sync::Mutex<Vec<(usize, ValueWait)>> = std::sync::Mutex
 /// shortcut: a wait holds its whole list (and submission) back, not only
 /// the commands after it.
 pub(crate) fn unmet_waits(lists: &[This]) -> Vec<ValueWait> {
+    if !VALUE_WAITS_NONEMPTY.load(std::sync::atomic::Ordering::Acquire) {
+        return Vec::new();
+    }
     let mut waits = VALUE_WAITS.lock().unwrap_or_else(|e| e.into_inner());
     let mut unmet = Vec::new();
     waits.retain(|&(list, wait)| {
@@ -2279,6 +2286,9 @@ pub(crate) fn unmet_waits(lists: &[This]) -> Vec<ValueWait> {
         }
         false
     });
+    if waits.is_empty() {
+        VALUE_WAITS_NONEMPTY.store(false, std::sync::atomic::Ordering::Release);
+    }
     unmet
 }
 
@@ -2286,6 +2296,9 @@ pub(crate) fn unmet_waits(lists: &[This]) -> Vec<ValueWait> {
 /// met or not, at the list's first place in the submission.
 #[cfg(windows)]
 pub(crate) fn waits_by_list(lists: &[This]) -> Vec<Vec<ValueWait>> {
+    if !VALUE_WAITS_NONEMPTY.load(std::sync::atomic::Ordering::Acquire) {
+        return vec![Vec::new(); lists.len()];
+    }
     let mut waits = VALUE_WAITS.lock().unwrap_or_else(|e| e.into_inner());
     let mut by = vec![Vec::new(); lists.len()];
     waits.retain(|&(list, wait)| {
@@ -2297,6 +2310,9 @@ pub(crate) fn waits_by_list(lists: &[This]) -> Vec<Vec<ValueWait>> {
             None => true,
         }
     });
+    if waits.is_empty() {
+        VALUE_WAITS_NONEMPTY.store(false, std::sync::atomic::Ordering::Release);
+    }
     by
 }
 
@@ -2343,6 +2359,7 @@ fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: boo
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .push((this as usize, wait));
+    VALUE_WAITS_NONEMPTY.store(true, std::sync::atomic::Ordering::Release);
 }
 /// `Wait32BitValueX(Address, ComparisonFunction, UINT ReferenceValue,
 /// UINT MaskValue, Flags)`: the value is and-ed with the mask

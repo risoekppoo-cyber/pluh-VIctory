@@ -200,6 +200,7 @@ impl HostList {
         candidates.clear();
         producers.candidates = candidates;
         if changed {
+            self.has_constant_producers.store(true, Ordering::Relaxed);
             self.constant_writes.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -233,6 +234,9 @@ impl HostList {
         end: usize,
     ) -> Option<(ID3D12Resource, u64, u64)> {
         let commands = self.constant_commands.as_ref()?;
+        if submit_fast() && !self.has_constant_producers.load(Ordering::Relaxed) {
+            return None;
+        }
         let mut deferred = self.deferred();
         let producers = &mut deferred.constant_producers;
         let (serial, shadow) = producers.source(from, end)?;

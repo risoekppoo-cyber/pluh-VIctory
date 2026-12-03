@@ -336,6 +336,30 @@ fn touched(ranges: &[(usize, usize)], r: (usize, usize)) -> bool {
 /// step that writes what an earlier one reads or writes, or reads what it
 /// writes, is of a higher level. Our list does them level by level.
 fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, usize)>) -> Result<Vec<(usize, u32)>, &'static str> {
+    if submit_fast() || crate::asked_for!("VICTORY_FILL_PLAN") {
+        if let Some(steps) = independent_fills(does) {
+            return Ok(steps);
+        }
+    }
+    plan_dependencies(does, stage, by_order, behind)
+}
+
+/// Without any title-memory writers all selected fills read the original
+/// bytes at level zero. Return to the general planner for hazards and
+/// refusals so their precedence and the placed-copy split stay identical.
+fn independent_fills(does: &[Does]) -> Option<Vec<(usize, u32)>> {
+    let mut steps = Vec::new();
+    for (i, step) in does.iter().enumerate() {
+        match step {
+            Does::Fill { asked: true, to: true, .. } if steps.len() < MOST => steps.push((i, 0)),
+            Does::Fill { asked: false, .. } | Does::Refresh { .. } | Does::Read { asked: false, .. } => {}
+            _ => return None,
+        }
+    }
+    Some(steps)
+}
+
+fn plan_dependencies(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, usize)>) -> Result<Vec<(usize, u32)>, &'static str> {
     let takes = |d: &Does| match *d {
         Does::Copy { .. } if stage < 2 => Err("a buffer copy (VICTORY_CARD_STEPS=2 does it on the card)"),
         Does::Fill { to: false, .. } => Err("a fill of memory the card cannot be given the bytes of"),
@@ -428,6 +452,9 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
         }
     }
     let mut out: Vec<(usize, u32)> = Vec::with_capacity(order.len());
+    // Cached `(reads, writes)` per entry in `out` so the inner loop avoids
+    // re-matching `reads_writes(&does[j])` O(N^2) times.
+    let mut out_rw: Vec<((usize, usize), (usize, usize))> = Vec::with_capacity(order.len());
     // The copies among them, which alone put others behind them or have to
     // stand behind others.
     let mut copies: Vec<usize> = Vec::new();
@@ -439,21 +466,32 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
         let mut level = 0;
         // Behind what writes what this reads or writes, and, if this
         // writes, behind what reads it.
-        let ahead: Box<dyn Iterator<Item = usize>> =
-            if writes { Box::new(0..out.len()) } else { Box::new(copies.iter().copied()) };
-        for k in ahead {
-            let (j, at): (usize, u32) = out[k];
-            let Some((jr, jw)) = reads_writes(&does[j]) else {
-                continue;
-            };
-            if at >= level && (meet(jw, r) || meet(jw, w) || meet(jr, w)) {
-                level = at + 1;
+        if writes {
+            for k in 0..out.len() {
+                let at = out[k].1;
+                if at >= level {
+                    let (jr, jw) = out_rw[k];
+                    if meet(jw, r) || meet(jw, w) || meet(jr, w) {
+                        level = at + 1;
+                    }
+                }
+            }
+        } else {
+            for &k in &copies {
+                let at = out[k].1;
+                if at >= level {
+                    let (jr, jw) = out_rw[k];
+                    if meet(jw, r) || meet(jw, w) || meet(jr, w) {
+                        level = at + 1;
+                    }
+                }
             }
         }
         if writes {
             copies.push(out.len());
         }
         out.push((i, level));
+        out_rw.push((r, w));
     }
     Ok(out)
 }
@@ -491,14 +529,16 @@ fn holder(writers: &[Writer], from: usize, to: usize) -> Result<Arc<Shadow>, &'s
 }
 
 /// What the steps of `runs` do, and which step each is (its list by address,
-/// its place in it). `written`: what flights may write.
-fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(usize, usize)>) {
+/// its place in it, and its index in `runs`). `written`: what flights may write.
+fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(usize, usize)>, Vec<usize>) {
     let all: usize = runs.iter().map(|list| list.deferred().copies.len()).sum();
     let mut does = Vec::with_capacity(all);
     // Which step each is. One list's lock at a time: a submission may
     // name a list twice.
     let mut steps = Vec::with_capacity(all);
-    for list in runs {
+    let mut run_idx = Vec::with_capacity(all);
+    for (r_i, list) in runs.iter().enumerate() {
+        let ptr = std::ptr::from_ref::<HostList>(list) as usize;
         for (i, step) in list.deferred().copies.iter().enumerate() {
             does.push(match step {
                 &Step::Copy(dst, src, len) => Does::Copy {
@@ -536,10 +576,11 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(u
                 Step::Placed(p) => Does::Placed { dst: p.dst, src: p.src, len: p.len },
                 Step::GpuWrite(..) | Step::Host(..) => continue,
             });
-            steps.push((std::ptr::from_ref::<HostList>(list) as usize, i));
+            steps.push((ptr, i));
+            run_idx.push(r_i);
         }
     }
-    (does, steps)
+    (does, steps, run_idx)
 }
 
 /// With flights in the air: before which of `runs` the submission is cut so
@@ -557,7 +598,7 @@ pub(super) fn cut_for(runs: &[&HostList]) -> Option<usize> {
     }
     let written = line().written.clone();
     blocked_by(&written, runs, false)?;
-    let (does, steps) = does_of(&written, runs);
+    let (does, steps, _) = does_of(&written, runs);
     let mut behind = None;
     if plan(&does, stage(), true, &mut behind) != Err(BEHIND_PLACED) {
         return None;
@@ -632,9 +673,20 @@ fn record(
 ) {
     // Every range is checked against its buffer and the staging buffer before
     // it is recorded so out-of-range copies are dropped instead of faulting.
-    let fits = |&&(buffer, offset, at, len): &&(&ID3D12Resource, u64, u64, u64)| {
-        // SAFETY: a plain query of a live buffer.
-        let width = unsafe { buffer.GetDesc() }.Width;
+    // Cache `GetDesc().Width` per unique buffer pointer to avoid thousands of
+    // redundant D3D12 COM virtual calls per frame.
+    let mut widths: Vec<(*mut std::ffi::c_void, u64)> = Vec::new();
+    let mut fits = |&&(buffer, offset, at, len): &&(&ID3D12Resource, u64, u64, u64)| {
+        let raw = buffer.as_raw();
+        let width = match widths.iter().find(|&&(p, _)| p == raw) {
+            Some(&(_, w)) => w,
+            None => {
+                // SAFETY: a plain query of a live buffer.
+                let w = unsafe { buffer.GetDesc() }.Width;
+                widths.push((raw, w));
+                w
+            }
+        };
         let ok = len != 0
             && offset.checked_add(len).is_some_and(|end| end <= width)
             && at.checked_add(len).is_some_and(|end| end <= BETWEEN);
@@ -654,8 +706,8 @@ fn record(
         }
         ok
     };
-    let reads: Vec<_> = reads.iter().filter(fits).copied().collect();
-    let writes: Vec<_> = writes.iter().filter(fits).copied().collect();
+    let reads: Vec<_> = reads.iter().filter(|x| fits(x)).copied().collect();
+    let writes: Vec<_> = writes.iter().filter(|x| fits(x)).copied().collect();
     let (reads, writes) = (&reads[..], &writes[..]);
     let common = D3D12_RESOURCE_STATE_COMMON;
     let (source, dest) = (D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -731,6 +783,10 @@ pub(super) fn trim() {
 /// Since the last frame-rate line: fills and copies done on the card, their
 /// bytes, submissions that waited instead, refused by a check, and fills that read where a
 /// copy at its place ahead of them takes its bytes from ([`read_behind_placed`]).
+/// Diagnostic sub-split for `planning steps done on the card` (`VICTORY_SUBMIT_SPLIT=1`):
+/// `[does+plan, holder+mapped, record, slots]` in nanoseconds.
+static STEP_SPLIT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
 static DONE: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
 /// What [`Host::card_steps`] took off a submission: the list that does it,
@@ -812,8 +868,10 @@ impl Host {
     }
 
     fn take_steps(&self, written: &[(usize, usize)], runs: &[&HostList]) -> Result<Option<Taken>, &'static str> {
+        let split = submit_split_on();
+        let t0 = split.then(std::time::Instant::now);
         let mut spent = crate::timeline::span("steps on the card: chosen");
-        let (mut does, steps) = does_of(written, runs);
+        let (mut does, steps, run_idx) = does_of(written, runs);
         let by_source = placed_reads() && read_behind_placed(&mut does, written) > 0;
         if by_source && placed_read_on_cpu(&does, written) {
             return Err(PLACED_READER);
@@ -822,6 +880,10 @@ impl Host {
         if chosen.is_empty() {
             return Ok(None);
         }
+        let t1 = t0.map(|t| {
+            STEP_SPLIT[0].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            std::time::Instant::now()
+        });
         spent.next("steps on the card: what holds their bytes");
         let mut writers = {
             let line = line();
@@ -895,11 +957,21 @@ impl Host {
                     held.clear();
                     To::Copy(to, dst)
                 }
-                _ => match fill_to(runs, steps[i]) {
-                    Some(FillTo::Slot(heap, index)) => To::Slot(heap, index),
-                    Some(FillTo::Buffer(buffer)) => To::Buffer(buffer),
-                    None => continue,
-                },
+                _ => {
+                    let ft = if submit_fast() {
+                        match runs[run_idx[i]].deferred().copies.get(steps[i].1) {
+                            Some(Step::Fill(_, _, _, to, _)) => to.clone(),
+                            _ => None,
+                        }
+                    } else {
+                        fill_to(runs, steps[i])
+                    };
+                    match ft {
+                        Some(FillTo::Slot(heap, index)) => To::Slot(heap, index),
+                        Some(FillTo::Buffer(buffer)) => To::Buffer(buffer),
+                        None => continue,
+                    }
+                }
             };
             ops.push(Op {
                 from: (from, src),
@@ -909,6 +981,10 @@ impl Host {
                 to,
             });
         }
+        let t2 = t1.map(|t| {
+            STEP_SPLIT[1].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            std::time::Instant::now()
+        });
         spent.next("steps on the card: the list");
         let Some(own) = self.own_list() else {
             return Err("no host list or buffer for it");
@@ -962,11 +1038,21 @@ impl Host {
         own.list.close();
         // SAFETY: a live buffer.
         let gpu = unsafe { own.between.GetGPUVirtualAddress() };
+        let t3 = t2.map(|t| {
+            STEP_SPLIT[2].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            std::time::Instant::now()
+        });
         spent.next("steps on the card: the slots");
         // (11,000 slots a frame in a street, two descriptors each: on
         // several threads, a slot always on the same one, in the steps'
         // order.)
-        let parts = if ops.len() < 256 { 1 } else { 8 };
+        let parts = if submit_fast() {
+            if ops.len() < 64 { 1 } else if ops.len() < 256 { 4 } else { 8 }
+        } else if ops.len() < 256 {
+            1
+        } else {
+            8
+        };
         crate::land::each_under(parts, &|part| {
             // (A heap that is gone: nothing can read the slot.)
             crate::descriptor::constant_slots(
@@ -977,6 +1063,9 @@ impl Host {
                 }),
             );
         });
+        if let Some(t) = t3 {
+            STEP_SPLIT[3].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
         let copies = ops.iter().filter(|op| matches!(op.to, To::Copy(..))).count();
         DONE[0].fetch_add((ops.len() - copies) as u64, Ordering::Relaxed);
         DONE[1].fetch_add(copies as u64, Ordering::Relaxed);
@@ -1060,6 +1149,13 @@ pub(super) fn log(frames: f64) {
         d[3],
         d[4],
     );
+    if submit_split_on() {
+        let s: [f64; 4] = std::array::from_fn(|i| STEP_SPLIT[i].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
+        tracing::info!(
+            "card_steps sub-split per frame (VICTORY_SUBMIT_SPLIT=1): plan {:.2} ms, holder+map {:.2} ms, record {:.2} ms, slots {:.2} ms",
+            s[0], s[1], s[2], s[3]
+        );
+    }
     #[cfg(feature = "diagnostics")]
     {
         let noted = NOTED.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();

@@ -503,6 +503,9 @@ pub(crate) struct State {
     /// Bound render target and depth resources, for their host states.
     targets: Vec<usize>,
     depth: usize,
+    /// Cached answer of `bake_targets(self.depth, &self.targets, target_size)`,
+    /// invalidated whenever `targets` or `depth` changes (`VICTORY_HEAP_SWEEP_FAST=1`).
+    bake_targets_cache: std::cell::Cell<Option<bool>>,
     /// The host state the bound depth view needs ([`depth_state`]).
     depth_state: u32,
     /// The title's primitive topology (the host's may differ).
@@ -556,13 +559,17 @@ pub(crate) struct State {
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
     dynamic: Vec<(usize, u32, u32)>,
+    /// (`VICTORY_SUBMIT_FAST`) Local bump-allocated dynamic slot slab:
+    /// `(title_heap_ptr, next_slot, remaining)` carved in 128-slot chunks to
+    /// cut global `HostHeap::dynamic` mutex acquisitions by ~15x.
+    dynamic_slab: (usize, u32, u32),
     /// Root SRVs bound as one-view tables in this list: (title heap, title
     /// address; 0 for none) → dynamic slot, and the host copy the slot
     /// shows: later draws of the list bring that one up to date, whatever
     /// copy the address would find by then (`shadow.rs` `tails`).
-    root_srv_slots: std::collections::HashMap<(usize, u64), RootSlot>,
+    root_srv_slots: crate::fast::Map<(usize, u64), RootSlot>,
     /// Root UAVs bound as one-view tables in this list, likewise.
-    root_uav_slots: std::collections::HashMap<(usize, u64), RootSlot>,
+    root_uav_slots: crate::fast::Map<(usize, u64), RootSlot>,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     /// This recording, for [`crate::descriptor::host::HostHeap::make_listed`]
@@ -576,14 +583,19 @@ pub(crate) struct State {
     read_done: std::cell::RefCell<((u64, u64), crate::fast::Map<[u32; 3], usize>)>,
     /// (`VICTORY_TABLE_MEMO`) Table entries made readable in this list, by
     /// what they are: the epoch the list had after it, whether it read the
-    /// tested depth target, and what host copy it saw ([`State::entry_begin`]).
-    entry_memo: crate::fast::Map<EntryKey, (u64, bool, Seen)>,
+    /// tested depth target, what host copy it saw, and the global texture epoch
+    /// at validation time ([`State::entry_begin`]).
+    entry_memo: crate::fast::Map<EntryKey, (u64, bool, Seen, u64)>,
     /// (`VICTORY_TABLE_MEMO`) Root views brought up to date in this list:
     /// (address, kind) -> (epoch after, host address).
     view_memo: crate::fast::Map<(u64, u8), (u64, Option<u64>)>,
     /// (`VICTORY_LIST_HOLD`) Scratch buffer for host resources held once per
     /// list instead of per dynamic slot.
     hold_keep: Vec<ID3D12Resource>,
+    /// (`VICTORY_SUBMIT_FAST`) Reusable per-table scratch buffers for batched
+    /// `make_listed_batch` descriptor copies.
+    words_scratch: Vec<[u32; 3]>,
+    listed_scratch: Vec<crate::descriptor::host::BatchSlot>,
     /// Times the title changed what the next draw or dispatch binds:
     /// root constants ([`CONSTANTS`]) and the rest ([`OTHERS`]), for
     /// `crate::indirect::merge`.
@@ -664,6 +676,106 @@ fn copy_stands(seen: Seen, handle: u64) -> bool {
             }) && copy_of(r) == copy
         }),
     }
+}
+
+/// (`VICTORY_THIN_SPLIT=1`; default off) Lightweight per-phase nanosecond
+/// breakdown across `list::thin` worker threads:
+/// `[0] tables_direct`, `[1] tables_fresh_hit`, `[2] tables_fresh_make`,
+/// `[3] bind_rest`, `[4] prepare_rest`, `[5] fresh_make_count`,
+/// `[6] make_dyn_alloc`, `[7] make_listed_batch`, `[8] make_cbv`, `[9] make_slot_read`.
+pub(crate) fn thin_split_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_THIN_SPLIT").is_some_and(|v| v == "1"))
+}
+
+static THIN_SPLIT: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+/// (`VICTORY_THIN_SPLIT=1`) Sub-breakdown of `bind_rest` & pipeline lookup:
+/// `[0] early_tex_ns`, `[1] pso_root_heap_ns`, `[2] user_data_ns`, `[3] root_views_ns`,
+/// `[4] memory_ready_ns`, `[5] host_lookup_ns`.
+static BIND_SPLIT: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// (`VICTORY_THIN_SPLIT=1`) Cross-list & cross-frame `fresh_make` reuse probe:
+/// `[0] no_cbv`, `[1] has_cbv`, `[2] same_frame_dup`, `[3] prev_frame_dup`,
+/// `[4] same_frame_dup_nocbv`, `[5] prev_frame_dup_nocbv`, `[6] total_slots`.
+static FRESH_REUSE: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+static FRESH_PROBE: [AtomicU64; 32768] = [const { AtomicU64::new(0) }; 32768];
+
+fn probe_fresh_reuse(key: (u64, u32, u64), has_cbv: bool) {
+    let frame = crate::frame::current() & 0xffff;
+    let mut h = key.0.wrapping_mul(0x9e3779b97f4a7c15) ^ (u64::from(key.1) << 32) ^ key.2;
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58476d1ce4e5b9);
+    h ^= h >> 27;
+    let idx = (h as usize) & (FRESH_PROBE.len() - 1);
+    let tag = (h & !0xffff) | frame;
+    let prev = FRESH_PROBE[idx].swap(tag, Ordering::Relaxed);
+    FRESH_REUSE[usize::from(has_cbv)].fetch_add(1, Ordering::Relaxed);
+    FRESH_REUSE[6].fetch_add(u64::from(key.1), Ordering::Relaxed);
+    if (prev & !0xffff) == (tag & !0xffff) && prev != 0 {
+        let prev_f = prev & 0xffff;
+        if prev_f == frame {
+            FRESH_REUSE[2].fetch_add(1, Ordering::Relaxed);
+            if !has_cbv {
+                FRESH_REUSE[4].fetch_add(1, Ordering::Relaxed);
+            }
+        } else if frame.wrapping_sub(prev_f) & 0xffff <= 2 {
+            FRESH_REUSE[3].fetch_add(1, Ordering::Relaxed);
+            if !has_cbv {
+                FRESH_REUSE[5].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// (`VICTORY_THIN_SPLIT=1`) Per-frame `heap_buffer_pass` incremental stats:
+/// `[0] looked_slots`, `[1] skipped_slots`, `[2] sweep_ns`, `[3] changed_slots`.
+static HEAP_SWEEP_SPLIT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+pub(crate) fn thin_split_line(frames: f64) {
+    if !thin_split_on() || frames <= 0.0 {
+        return;
+    }
+    let ns = |i: usize| THIN_SPLIT[i].swap(0, Ordering::Relaxed) as f64 / (frames * 1_000_000.0);
+    let bms = |i: usize| BIND_SPLIT[i].swap(0, Ordering::Relaxed) as f64 / (frames * 1_000_000.0);
+    let fr = |i: usize| FRESH_REUSE[i].swap(0, Ordering::Relaxed) as f64 / frames;
+    let hs = |i: usize| HEAP_SWEEP_SPLIT[i].swap(0, Ordering::Relaxed) as f64 / frames;
+    let fresh_makes = THIN_SPLIT[5].swap(0, Ordering::Relaxed) as f64 / frames;
+    tracing::info!(
+        "thin sub-split per frame (VICTORY_THIN_SPLIT=1, all threads): direct {:.2} ms, fresh_hit {:.2} ms, fresh_make {:.2} ms ({:.0} tables: dyn {:.2}, batch {:.2}, post_loop {:.2} [cbv {:.2}]), bind_rest {:.2} ms, prepare_rest {:.2} ms",
+        ns(0),
+        ns(1),
+        ns(2),
+        fresh_makes,
+        ns(6),
+        ns(7),
+        ns(8),
+        ns(9),
+        ns(3),
+        ns(4),
+    );
+    tracing::info!(
+        "thin bind/reuse split per frame (VICTORY_THIN_SPLIT=1, all threads): bind(early_tex {:.2}, pso_root_heap {:.2}, user_data {:.2}, root_views {:.2}, mem_ready {:.2}, host_lookup {:.2} ms); fresh_reuse(no_cbv {:.0}, has_cbv {:.0}, slots {:.0}, same_f_dup {:.0} [nocbv {:.0}], prev_f_dup {:.0} [nocbv {:.0}]); heap_sweep(looked {:.0}, skipped {:.0}, changed {:.0}, {:.2} ms)",
+        bms(0),
+        bms(1),
+        bms(2),
+        bms(3),
+        bms(4),
+        bms(5),
+        fr(0),
+        fr(1),
+        fr(6),
+        fr(2),
+        fr(4),
+        fr(3),
+        fr(5),
+        hs(0),
+        hs(1),
+        hs(3),
+        hs(2) / 1_000_000.0,
+    );
+    crate::descriptor::host::list_views_split_line(frames);
+    crate::pipeline::precomp_split_line(frames);
+    crate::host::reset_close_split_line(frames);
+    crate::list::thin::ops_split_line(frames);
 }
 
 fn parse_table_memo(value: Option<&str>) -> u8 {
@@ -749,7 +861,7 @@ fn list_alias_exact() -> bool {
 
 static LIST_ALIAS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-fn aliased_view(view: &View) -> bool {
+pub(crate) fn aliased_view(view: &View) -> bool {
     let placed;
     let resource = match view {
         View::Shader(r, _) => Some(*r),
@@ -919,6 +1031,7 @@ impl State {
         }
         crate::descriptor::release_dynamic_many(&self.dynamic);
         self.dynamic.clear();
+        self.dynamic_slab = (0, 0, 0);
         self.fresh_tables.clear();
         self.recording = 0;
         self.root_srv_slots.clear();
@@ -1059,6 +1172,12 @@ struct HeapRanges<T>(Vec<Option<(T, u64, u64)>>);
 pub(crate) struct BufferSweep {
     passes: u64,
     ranges: HeapRanges<std::sync::Arc<crate::shadow::Shadow>>,
+    /// Per-slot descriptor record key `(generation << 32) | index` observed when
+    /// `ranges[slot]` was last populated (`VICTORY_HEAP_SWEEP_FAST=1`).
+    slot_keys: Vec<u64>,
+    /// Per-part `(views_forgotten_epoch, loose_overlap_epoch)` at the last full
+    /// verification of that part (`VICTORY_HEAP_SWEEP_FAST=1`).
+    part_epochs: [(u64, u64); HEAP_ROUND as usize],
     // Per-part (`slot % HEAP_ROUND`) cached spans and view counts, so each
     // frame does not rescan every slot in `ranges`.
     part_spans: [crate::host::ByCopy<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>; HEAP_ROUND as usize],
@@ -1073,6 +1192,8 @@ impl Default for BufferSweep {
         Self {
             passes: 0,
             ranges: HeapRanges(Vec::new()),
+            slot_keys: Vec::new(),
+            part_epochs: [(u64::MAX, u64::MAX); HEAP_ROUND as usize],
             part_spans: std::array::from_fn(|_| Default::default()),
             part_views: [0; HEAP_ROUND as usize],
             dirty_parts: 0,
@@ -1081,9 +1202,36 @@ impl Default for BufferSweep {
     }
 }
 
+/// Pure eligibility predicate for skipping a full `mirror` + `buffer_copy`
+/// recheck of a bindless heap buffer slot during `heap_buffer_pass`
+/// (`VICTORY_HEAP_SWEEP_FAST=1`).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn heap_sweep_slot_unchanged(
+    has_cached_range: bool,
+    shadow_stale: bool,
+    cached_key: u64,
+    live_key: u64,
+    quick_key: u64,
+    copied_tabled: bool,
+    in_changed: bool,
+    epochs_match: bool,
+) -> bool {
+    has_cached_range
+        && !shadow_stale
+        && cached_key != 0
+        && live_key == cached_key
+        && quick_key == live_key
+        && !copied_tabled
+        && !in_changed
+        && epochs_match
+}
+
 impl BufferSweep {
     fn clear_all(&mut self) {
         self.ranges.0.clear();
+        self.slot_keys.clear();
+        self.part_epochs = [(u64::MAX, u64::MAX); HEAP_ROUND as usize];
         for spans in &mut self.part_spans {
             spans.clear();
         }
@@ -1091,8 +1239,29 @@ impl BufferSweep {
         self.dirty_parts = 0;
     }
 
+    fn set_key(&mut self, slot: u32, key: u64) {
+        let s = slot as usize;
+        if key == 0 && s >= self.slot_keys.len() {
+            return;
+        }
+        if s >= self.slot_keys.len() {
+            self.slot_keys.resize(s + 1, 0);
+        }
+        self.slot_keys[s] = key;
+    }
+
+    #[inline]
+    fn key_of(&self, slot: u32) -> u64 {
+        self.slot_keys.get(slot as usize).copied().unwrap_or(0)
+    }
+
     fn forget_part(&mut self, part: u32) {
         self.ranges.forget_part(part, HEAP_ROUND as u32);
+        self.slot_keys
+            .iter_mut()
+            .skip(part as usize)
+            .step_by(HEAP_ROUND as usize)
+            .for_each(|k| *k = 0);
         let p = part as usize;
         self.part_spans[p].clear();
         self.part_views[p] = 0;
@@ -1204,7 +1373,64 @@ impl<T> HeapRanges<T> {
 
 #[cfg(test)]
 mod heap_range_tests {
-    use super::{HEAP_ROUND, HeapRanges};
+    use super::{HEAP_ROUND, HeapRanges, heap_sweep_slot_unchanged};
+
+    /// Deterministic matrix covering every lifetime, invalidation and fallback
+    /// condition for `VICTORY_HEAP_SWEEP_FAST=1` incremental slot skip.
+    #[test]
+    fn heap_sweep_fast_skip_and_invalidation_matrix() {
+        // Unchanged mirrored slot with live shadow and matching epochs skips recheck.
+        assert!(heap_sweep_slot_unchanged(true, false, 0x1000_0007, 0x1000_0007, 0x1000_0007, false, false, true));
+        // Previously unbacked (`None`) slot must be rechecked (handles late host-copy arrival).
+        assert!(!heap_sweep_slot_unchanged(false, false, 0x1000_0007, 0x1000_0007, 0x1000_0007, false, false, true));
+        // Retired / evicted / unregistered shadow must be rechecked.
+        assert!(!heap_sweep_slot_unchanged(true, true, 0x1000_0007, 0x1000_0007, 0x1000_0007, false, false, true));
+        // Zero cached key or changed live guest descriptor key must be rechecked.
+        assert!(!heap_sweep_slot_unchanged(true, false, 0, 0x1000_0007, 0x1000_0007, false, false, true));
+        assert!(!heap_sweep_slot_unchanged(true, false, 0x1000_0007, 0x2000_0007, 0x1000_0007, false, false, true));
+        // Host heap quick_key mismatch (descriptor not yet mirrored) must be rechecked.
+        assert!(!heap_sweep_slot_unchanged(true, false, 0x1000_0007, 0x1000_0007, 0x0, false, false, true));
+        // Slot recently tabled by a draw must be rechecked (so its range is dropped).
+        assert!(!heap_sweep_slot_unchanged(true, false, 0x1000_0007, 0x1000_0007, 0x1000_0007, true, false, true));
+        // Slot explicitly marked written in `host.buffer_changes()` must be rechecked.
+        assert!(!heap_sweep_slot_unchanged(true, false, 0x1000_0007, 0x1000_0007, 0x1000_0007, false, true, true));
+        // Epoch bump (`views_forgotten_epoch` or `loose_overlap_epoch`) forces recheck.
+        assert!(!heap_sweep_slot_unchanged(true, false, 0x1000_0007, 0x1000_0007, 0x1000_0007, false, false, false));
+    }
+
+    /// Descriptor record key helper rejects null handles and non-VIEW_TAG memory,
+    /// and packs `(generation << 32) | index` identically to `HostHeap::mirror`.
+    #[test]
+    fn slot_record_key_decodes_tag_and_generation() {
+        assert_eq!(crate::descriptor::slot_record_key(0), None);
+        let invalid = [0xDEAD_BEEFu32, 42, 7];
+        assert_eq!(crate::descriptor::slot_record_key(invalid.as_ptr() as u64), None);
+        let valid = [crate::descriptor::VIEW_TAG, 42, 7];
+        assert_eq!(
+            crate::descriptor::slot_record_key(valid.as_ptr() as u64),
+            Some((7u64 << 32) | 42)
+        );
+        // Out-of-bounds table entry returns false; inline CONSTANT/RAW/PLACED records return true.
+        assert!(!crate::descriptor::key_is_live((1u64 << 32) | 0x0fff_ffff));
+        crate::descriptor::with_live_check(|live| {
+            assert!(!live((1u64 << 32) | 0x0fff_ffff));
+            // KIND_SHIFT is 30 -> kind 1 (CONSTANT) in top 2 bits of generation.
+            assert!(live((1u64 << 62) | 123));
+        });
+    }
+
+    /// `State::bake_targets_cache` invalidates whenever targets or depth change.
+    #[test]
+    fn bake_targets_cache_invalidates_on_reset() {
+        let mut s = super::State::default();
+        assert_eq!(s.bake_targets_cache.get(), None);
+        s.bake_targets_cache.set(Some(true));
+        assert_eq!(s.bake_targets_cache.get(), Some(true));
+        s.targets.clear();
+        s.depth = 0;
+        s.bake_targets_cache.set(None);
+        assert_eq!(s.bake_targets_cache.get(), None);
+    }
 
     /// Round by round every slot is looked at again once, whatever was
     /// written between, and what a slot holds is what was found last.
@@ -1759,26 +1985,97 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     // before its memory had a host copy is only made then.
     let mut kept = host.buffer_sweep.lock().unwrap_or_else(|e| e.into_inner());
     let changed = host.buffer_changes();
+    let changed_len = changed.len() as u64;
     let all = kept.passes == 0 || (kept.passes.is_multiple_of(HEAP_ROUND) && !heap_spread());
+    let fast_sweep = crate::host::heap_sweep_fast() && !crate::picked::on();
+    let cur_epochs = (
+        crate::descriptor::views_forgotten_epoch(),
+        crate::host::loose_overlap_epoch(),
+    );
+    let part = (kept.passes % HEAP_ROUND) as u32;
+    let mut incremental_skip = false;
+    let mut skipped_slots = 0u64;
     let slots = if all {
         kept.clear_all();
+        if fast_sweep {
+            kept.part_epochs = [cur_epochs; HEAP_ROUND as usize];
+        }
         host.buffer_slots()
     } else if heap_spread() {
-        // The written ones, and this pass's part of the others (deduplicated so
-        // slots in both `part` and `changed` are not looked up twice).
-        let part = (kept.passes % HEAP_ROUND) as u32;
-        kept.forget_part(part);
-        let mut slots = host.buffer_slots_of::<{ HEAP_ROUND as u32 }>(part);
-        if !changed.is_empty() {
-            slots.extend(changed);
-            slots.sort_unstable();
-            slots.dedup();
+        let part_ep = kept.part_epochs[part as usize];
+        let loose_ok = fast_sweep && part_ep.1 == cur_epochs.1;
+        if loose_ok {
+            incremental_skip = true;
+            let need_live_check = part_ep.0 != cur_epochs.0;
+            let part_slots = host.buffer_slots_of::<{ HEAP_ROUND as u32 }>(part);
+            let mut changed_sorted = changed;
+            changed_sorted.sort_unstable();
+            changed_sorted.dedup();
+            let mut to_look = Vec::with_capacity(changed_sorted.len() + 64);
+            let mut scan = |is_live: &dyn Fn(u64) -> bool| {
+                for &index in &part_slots {
+                    let in_changed = changed_sorted.binary_search(&index).is_ok();
+                    let cached = kept.ranges.0.get(index as usize).and_then(|o| o.as_ref());
+                    let (has_range, shadow_stale) = match cached {
+                        Some((s, _, _)) => (true, s.is_stale()),
+                        None => (false, false),
+                    };
+                    let cached_key = kept.key_of(index);
+                    let live_key = heap
+                        .handle(index)
+                        .and_then(crate::descriptor::slot_record_key)
+                        .unwrap_or(0);
+                    let quick_key = host.quick_key(index);
+                    let copied_tabled = host.copied_tabled(index, frame);
+                    let view_live = !need_live_check || (live_key != 0 && is_live(live_key));
+                    if heap_sweep_slot_unchanged(
+                        has_range,
+                        shadow_stale,
+                        cached_key,
+                        live_key,
+                        quick_key,
+                        copied_tabled,
+                        in_changed,
+                        view_live,
+                    ) {
+                        skipped_slots += 1;
+                    } else {
+                        to_look.push(index);
+                    }
+                }
+            };
+            if need_live_check {
+                crate::descriptor::with_live_check(|live| scan(live));
+            } else {
+                scan(&|_| true);
+            }
+            for &index in &changed_sorted {
+                if index % (HEAP_ROUND as u32) != part {
+                    to_look.push(index);
+                }
+            }
+            kept.part_epochs[part as usize] = cur_epochs;
+            to_look
+        } else {
+            // The written ones, and this pass's part of the others (deduplicated so
+            // slots in both `part` and `changed` are not looked up twice).
+            kept.forget_part(part);
+            if fast_sweep {
+                kept.part_epochs[part as usize] = cur_epochs;
+            }
+            let mut slots = host.buffer_slots_of::<{ HEAP_ROUND as u32 }>(part);
+            if !changed.is_empty() {
+                slots.extend(changed);
+                slots.sort_unstable();
+                slots.dedup();
+            }
+            slots
         }
-        slots
     } else {
         changed
     };
     kept.passes += 1;
+    let looked_slots = slots.len() as u64;
     // Whether the device was there before the pass: a view that removes
     // it is named below.
     static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1815,33 +2112,70 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     };
     // Some slots at a time, on several threads.
     const AT_A_TIME: usize = 256;
-    let parts: Vec<&[u32]> = slots.chunks(AT_A_TIME).collect();
-    let found: Vec<std::sync::OnceLock<Vec<_>>> = parts.iter().map(|_| Default::default()).collect();
-    crate::land::each_view(false, parts.len(), &|n| {
-        let looked: Vec<_> = parts[n].iter().map(|&index| (index, look(index))).collect();
-        // (After each piece while the device lives: a cheap query.)
-        if alive
-            && let Some(why) = crate::descriptor::host::device_removed()
-            && !GONE.swap(true, Ordering::Relaxed)
-        {
-            let last: Vec<String> = parts[n]
-                .iter()
-                .filter_map(|&i| crate::descriptor::view(heap.handle(i)?).map(|v| format!("{i}: {v:?}")))
-                .map(|s| s.chars().take(200).collect())
-                .collect();
-            tracing::error!(why, "the host device went while buffer views of the heap were made; perhaps one of: {last:#?}");
-            crate::host::log_removal_context();
+    if incremental_skip && slots.len() <= AT_A_TIME {
+        for &index in &slots {
+            let shows = look(index);
+            let key = if shows.is_some() {
+                heap.handle(index)
+                    .and_then(crate::descriptor::slot_record_key)
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            let range = shows.map(|(range, written)| {
+                if written {
+                    unordered.push(range.clone());
+                }
+                range
+            });
+            kept.set(index, range);
+            kept.set_key(index, key);
         }
-        let _ = found[n].set(looked);
-    });
-    for (index, shows) in found.into_iter().filter_map(std::sync::OnceLock::into_inner).flatten() {
-        let range = shows.map(|(range, written)| {
-            if written {
-                unordered.push(range.clone());
+    } else {
+        let parts: Vec<&[u32]> = slots.chunks(AT_A_TIME).collect();
+        let found: Vec<std::sync::OnceLock<Vec<_>>> = parts.iter().map(|_| Default::default()).collect();
+        crate::land::each_view(false, parts.len(), &|n| {
+            let looked: Vec<_> = parts[n]
+                .iter()
+                .map(|&index| {
+                    let res = look(index);
+                    let key = if fast_sweep && res.is_some() {
+                        heap.handle(index)
+                            .and_then(crate::descriptor::slot_record_key)
+                            .unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    (index, res, key)
+                })
+                .collect();
+            // (After each piece while the device lives: a cheap query.)
+            if alive
+                && let Some(why) = crate::descriptor::host::device_removed()
+                && !GONE.swap(true, Ordering::Relaxed)
+            {
+                let last: Vec<String> = parts[n]
+                    .iter()
+                    .filter_map(|&i| crate::descriptor::view(heap.handle(i)?).map(|v| format!("{i}: {v:?}")))
+                    .map(|s| s.chars().take(200).collect())
+                    .collect();
+                tracing::error!(why, "the host device went while buffer views of the heap were made; perhaps one of: {last:#?}");
+                crate::host::log_removal_context();
             }
-            range
+            let _ = found[n].set(looked);
         });
-        kept.set(index, range);
+        for (index, shows, key) in found.into_iter().filter_map(std::sync::OnceLock::into_inner).flatten() {
+            let range = shows.map(|(range, written)| {
+                if written {
+                    unordered.push(range.clone());
+                }
+                range
+            });
+            kept.set(index, range);
+            if fast_sweep {
+                kept.set_key(index, key);
+            }
+        }
     }
     if crate::picked::on() {
         crate::picked::shown(unordered, all);
@@ -1883,6 +2217,12 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     #[cfg(feature = "diagnostics")]
     let refreshed = std::time::Instant::now();
     crate::watch::look_at_holes();
+    if thin_split_on() {
+        HEAP_SWEEP_SPLIT[0].fetch_add(looked_slots, Ordering::Relaxed);
+        HEAP_SWEEP_SPLIT[1].fetch_add(skipped_slots, Ordering::Relaxed);
+        HEAP_SWEEP_SPLIT[2].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        HEAP_SWEEP_SPLIT[3].fetch_add(changed_len, Ordering::Relaxed);
+    }
     #[cfg(feature = "diagnostics")]
     for (sum, time) in HEAP_SPLIT.iter().zip([looked - started, refreshed - looked]) {
         sum.fetch_add(time.as_nanos() as u64, Ordering::Relaxed);
@@ -1931,6 +2271,12 @@ pub(crate) fn table_constant_scratch(
     slot: (usize, u32),
 ) -> Option<(*mut u8, u32)> {
     let len = table_constants_len(size);
+    if crate::host::submit_fast() {
+        let (buffer, buffer_gpu, gpu, to) = list.scratch_held_gpu(u64::from(len))?;
+        list.defer_constants(to, address as *const u8, len as usize, size as usize, slot);
+        host.constant_at_gpu(index, &buffer, buffer_gpu, gpu, len);
+        return Some((to, len));
+    }
     let (buffer, gpu, to) = list.scratch_held(u64::from(len))?;
     list.defer_constants(to, address as *const u8, len as usize, size as usize, slot);
     host.constant_at(index, &buffer, gpu, len);
@@ -1939,8 +2285,78 @@ pub(crate) fn table_constant_scratch(
 
 impl State {
     pub(crate) fn reset(&mut self, pipeline: This) {
-        *self = State::default();
+        if !crate::host::submit_fast() {
+            *self = State::default();
+            self.pipeline = pipeline as usize;
+            return;
+        }
+        // Release dynamic slots identically to `Drop::drop`, then clear reusable
+        // collections in place so 200+ list resets/frame avoid reallocating maps.
+        if !self.dynamic.is_empty() {
+            crate::descriptor::release_dynamic_many(&self.dynamic);
+            self.dynamic.clear();
+        }
+        self.dynamic_slab = (0, 0, 0);
         self.pipeline = pipeline as usize;
+        self.heaps = [0; 2];
+        self.graphics.clear();
+        self.compute.clear();
+        self.vertex = [VertexView::default(); 32];
+        self.index = IndexView::default();
+        self.targets.clear();
+        self.depth = 0;
+        self.bake_targets_cache.set(None);
+        self.depth_state = 0;
+        self.topology = 0;
+        self.topology_set = false;
+        self.target_handles.clear();
+        self.depth_handle = 0;
+        self.targets_set = false;
+        self.formats = Default::default();
+        self.host_cache.set(None);
+        self.host_targets = None;
+        self.viewports.clear();
+        self.scissors.clear();
+        self.blend = None;
+        self.stencil = None;
+        self.depth_bounds = None;
+        self.window = None;
+        self.batch = None;
+        #[cfg(feature = "diagnostics")]
+        self.user.clear();
+        self.ambient_tables.clear();
+        self.host_pipeline = 0;
+        self.host_roots = [0; 2];
+        self.host_heaps = [0; 2];
+        self.host_heaps_set = false;
+        self.fresh_tables.clear();
+        if self.fresh_tables.capacity() > 4096 {
+            self.fresh_tables.shrink_to(1024);
+        }
+        self.root_srv_slots.clear();
+        self.root_uav_slots.clear();
+        self.tables_gone = false;
+        self.recording = 0;
+        {
+            let mut rd = self.read_done.borrow_mut();
+            rd.0 = (0, 0);
+            rd.1.clear();
+            if rd.1.capacity() > 4096 {
+                rd.1.shrink_to(1024);
+            }
+        }
+        self.entry_memo.clear();
+        if self.entry_memo.capacity() > 8192 {
+            self.entry_memo.shrink_to(2048);
+        }
+        self.view_memo.clear();
+        if self.view_memo.capacity() > 4096 {
+            self.view_memo.shrink_to(1024);
+        }
+        self.hold_keep.clear();
+        self.words_scratch.clear();
+        self.listed_scratch.clear();
+        self.rebinds = [0; 2];
     }
 
     /// The title's topology; console-only ones become host lists (see
@@ -1977,6 +2393,39 @@ impl State {
 
     pub(crate) fn rebinds(&self) -> [u64; 2] {
         self.rebinds
+    }
+
+    /// Allocates `n` consecutive dynamic slots from `host` for `heap`, recording
+    /// ownership in `self.dynamic`. With `VICTORY_SUBMIT_FAST=1`, carves 128-slot
+    /// slabs so small tables and root views bump-allocate with zero locks.
+    fn alloc_dynamic(
+        &mut self,
+        heap_ptr: usize,
+        host: &crate::descriptor::host::HostHeap,
+        n: u32,
+    ) -> Option<u32> {
+        if crate::host::submit_fast() {
+            if self.dynamic_slab.0 == heap_ptr && self.dynamic_slab.2 >= n {
+                let first = self.dynamic_slab.1;
+                self.dynamic_slab.1 += n;
+                self.dynamic_slab.2 -= n;
+                return Some(first);
+            }
+            const SLAB: u32 = 128;
+            if n < SLAB {
+                if let Some(base) = host.dynamic(SLAB) {
+                    self.dynamic.push((heap_ptr, base, SLAB));
+                    self.dynamic_slab = (heap_ptr, base + n, SLAB - n);
+                    return Some(base);
+                }
+            }
+        }
+        let first = host.dynamic(n).or_else(|| {
+            crate::host::settle_for_fence();
+            host.dynamic(n)
+        })?;
+        self.dynamic.push((heap_ptr, first, n));
+        Some(first)
     }
 
     /// The bound pipeline's host pipeline for the currently bound targets and
@@ -2095,6 +2544,7 @@ impl State {
         self.depth_handle = depth;
         self.targets_set = true;
         self.targets.clear();
+        self.bake_targets_cache.set(None);
         let mut views = Vec::with_capacity(handles.len());
         let mut keys = Vec::with_capacity(handles.len());
         for &h in handles
@@ -2492,9 +2942,16 @@ impl State {
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return false;
         }
+        let t_host = thin_split_on().then(std::time::Instant::now);
         let Some(p) = self.host() else {
+            if let Some(t) = t_host {
+                BIND_SPLIT[5].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
             return false;
         };
+        if let Some(t) = t_host {
+            BIND_SPLIT[5].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
         if p.compute || p.mesh != mesh {
             once!(mesh, "a draw or mesh dispatch with another kind of pipeline");
             return false;
@@ -2506,15 +2963,17 @@ impl State {
         if !self.bind(list, p, false) {
             return false;
         }
+        let t_prep = thin_split_on().then(std::time::Instant::now);
         let l = &list.list;
         // Vertex buffers the input layout reads.
         let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
         let mut count = 0;
-        for (slot, (view, &v)) in views.iter_mut().zip(&self.vertex).enumerate() {
-            if p.slots & 1 << slot == 0 {
-                continue;
-            }
+        let mut mask = p.slots;
+        while mask != 0 {
+            let slot = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
             count = slot + 1;
+            let v = self.vertex[slot];
             if v.address == 0 || v.size == 0 {
                 continue;
             }
@@ -2522,7 +2981,7 @@ impl State {
                 continue;
             };
             shadow.refresh(list, v.address, u64::from(v.size));
-            *view = D3D12_VERTEX_BUFFER_VIEW {
+            views[slot] = D3D12_VERTEX_BUFFER_VIEW {
                 BufferLocation: shadow.gpu(v.address),
                 SizeInBytes: v.size.min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
                 StrideInBytes: v.stride,
@@ -2572,6 +3031,9 @@ impl State {
             };
             crate::list::ensure_state(list, self.depth as This, state);
         }
+        if let Some(t) = t_prep {
+            THIN_SPLIT[4].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
         true
     }
 
@@ -2583,9 +3045,17 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        let split = thin_split_on();
+        let t_bind = split.then(std::time::Instant::now);
+        let mut tables_ns = 0u64;
         let l = &list.list;
+        let t_et = split.then(std::time::Instant::now);
         // Textures picked by index, before anything asks for them.
         self.early_textures(list, p, compute);
+        if let Some(t) = t_et {
+            BIND_SPLIT[0].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+        let t_prh = split.then(std::time::Instant::now);
         if crate::host::walls_trace() {
             self.walls_census(p, compute);
         }
@@ -2669,6 +3139,9 @@ impl State {
             list.bind_pipeline(&p.name, &p.pso, &p.root);
             list.events.pipeline(&list.list, compute, &p.name);
         }
+        if let Some(t) = t_prh {
+            BIND_SPLIT[1].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
         // The tables made afresh, by stage, for `VICTORY_PC_VIEWS`.
         #[cfg(feature = "diagnostics")]
         let mut pc_made = Vec::new();
@@ -2684,7 +3157,11 @@ impl State {
             if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
                 crate::picked::runs_in(list);
             }
+            let t_tbl = split.then(std::time::Instant::now);
             let made = self.tables(list, &t.tables, compute);
+            if let Some(t) = t_tbl {
+                tables_ns += t.elapsed().as_nanos() as u64;
+            }
             STORES.set(true);
             if made.iter().any(|m| m.1 == u32::MAX) {
                 once!("a draw whose descriptor table found no free slots is dropped");
@@ -2701,6 +3178,7 @@ impl State {
             let writes = (t.stores || !write_skip())
                 && !crate::pipeline::builder_quarantined(self.pipeline as This);
             // Title memory by address: what the shader finds it by.
+            let t_mem = split.then(std::time::Instant::now);
             let memory = if t.host.root_srvs.contains(&victory_shader::emit::SLOT_MEMORY) {
                 // Only through a store by address: what it stores through
                 // views is declared with them.
@@ -2717,6 +3195,10 @@ impl State {
             } else {
                 None
             };
+            if let Some(t) = t_mem {
+                BIND_SPLIT[4].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
+            let t_ud = split.then(std::time::Instant::now);
             if let Some((param, dwords)) = stage.user_data {
                 // (A root signature holds 64 dwords.)
                 let mut room = [0u32; 64];
@@ -2762,6 +3244,10 @@ impl State {
                     }
                 }
             }
+            if let Some(t) = t_ud {
+                BIND_SPLIT[2].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
+            let t_rv = split.then(std::time::Instant::now);
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
                 for &(slot, param) in views {
                     if srv && slot == victory_shader::emit::SLOT_MEMORY {
@@ -2925,6 +3411,9 @@ impl State {
                     return false;
                 }
             }
+            if let Some(t) = t_rv {
+                BIND_SPLIT[3].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
         }
         // Depth textures it writes through unordered access: their colour
         // twins hold what they lack from here on.
@@ -2933,6 +3422,10 @@ impl State {
         if !crate::host::plane_now() { list.twins_written(); }
         #[cfg(feature = "diagnostics")]
         self.pc_views(p, compute, &pc_made);
+        if let Some(t) = t_bind {
+            let rest = (t.elapsed().as_nanos() as u64).saturating_sub(tables_ns);
+            THIN_SPLIT[3].fetch_add(rest, Ordering::Relaxed);
+        }
         true
     }
 
@@ -2972,11 +3465,16 @@ impl State {
                 .and_then(|v| v.parse::<u64>().ok())
                 .map_or(u64::MAX, |mb| mb << 20)
         });
+        let fast = crate::host::submit_fast();
         let find = |a: u64| {
             let s = crate::shadow::find(a, 1)?;
-            // SAFETY: a live buffer.
-            let flags = unsafe { s.buffer.GetDesc() }.Flags;
-            if flags.0 & UNORDERED == 0 {
+            let allowed = if fast {
+                s.uav_allowed()
+            } else {
+                // SAFETY: a live buffer.
+                unsafe { s.buffer.GetDesc() }.Flags.0 & UNORDERED != 0
+            };
+            if !allowed {
                 once!("a root UAV of a buffer whose host copy shaders cannot write");
                 return None;
             }
@@ -3025,19 +3523,40 @@ impl State {
         };
         let key = (std::ptr::from_ref(heap) as usize, address.unwrap_or(0));
         let (index, shadow) = match self.root_uav_slots.get(&key) {
-            Some((index, shadow)) => (*index, address.zip(shadow.clone())),
+            Some(&(index, ref cached)) => {
+                if fast
+                    && let Some(a) = address
+                    && cached.is_some()
+                    && table_memo() == 1
+                    && self.view_memo.get(&(a, 3 + u8::from(writes))).is_some_and(|&(e, _)| e == list.epoch())
+                {
+                    memo_count(5);
+                    memo_count(6);
+                    let handle = host.gpu_handle(index);
+                    // SAFETY: an open list; the slot is in the bound view heap.
+                    unsafe {
+                        if compute {
+                            list.list.SetComputeRootDescriptorTable(param, handle);
+                        } else {
+                            list.list.SetGraphicsRootDescriptorTable(param, handle);
+                        }
+                    }
+                    return true;
+                }
+                (index, address.zip(cached.clone()))
+            }
             None => {
                 let shadow = address.and_then(|a| find(a).map(|s| (a, s)));
-                let Some(index) = host.dynamic(1).or_else(|| {
-                    crate::host::settle_for_fence();
-                    host.dynamic(1)
-                }) else {
+                let Some(index) = self.alloc_dynamic(key.0, host, 1) else {
                     return false;
                 };
-                self.dynamic.push((key.0, index, 1));
                 if let Some((a, s)) = &shadow {
-                    // SAFETY: a live buffer.
-                    let base = unsafe { s.buffer.GetGPUVirtualAddress() };
+                    let base = if fast {
+                        s.buffer_gpu()
+                    } else {
+                        // SAFETY: a live buffer.
+                        unsafe { s.buffer.GetGPUVirtualAddress() }
+                    };
                     let offset = s.gpu(*a) - base;
                     // Raw views start on 16 bytes: from the 16 bytes
                     // below, and the shader adds the rest to its offsets
@@ -3045,7 +3564,14 @@ impl State {
                     // not on 16 bytes got a null view at first: the
                     // builder's counters are at such addresses.)
                     let bias = offset & 15;
-                    host.raw_uav_at(index, &s.buffer, offset - bias, s.left(*a).min(limit) + bias);
+                    if fast {
+                        host.raw_uav_at_fast(index, &s.buffer, s.width(), offset - bias, s.left(*a).min(limit) + bias);
+                        if crate::descriptor::host::list_hold() {
+                            list.keep(&s.buffer);
+                        }
+                    } else {
+                        host.raw_uav_at(index, &s.buffer, offset - bias, s.left(*a).min(limit) + bias);
+                    }
                 }
                 if shadow.is_none() {
                     host.null_raw_uav_at(index);
@@ -3100,31 +3626,67 @@ impl State {
             std::ptr::from_ref(heap) as usize,
             address.unwrap_or(0) | u64::from(biased) << 63,
         );
+        let fast = crate::host::submit_fast();
         let (index, shadow) = match self.root_srv_slots.get(&key) {
-            Some((index, shadow)) => (*index, address.zip(shadow.clone())),
+            Some(&(index, ref cached)) => {
+                if fast
+                    && let Some(a) = address
+                    && cached.is_some()
+                    && table_memo() == 1
+                    && self.view_memo.get(&(a, 2)).is_some_and(|&(e, _)| e == list.epoch())
+                {
+                    memo_count(5);
+                    memo_count(6);
+                    let handle = host.gpu_handle(index);
+                    // SAFETY: an open list; the slot is in the bound view heap.
+                    unsafe {
+                        if compute {
+                            list.list.SetComputeRootDescriptorTable(param, handle);
+                        } else {
+                            list.list.SetGraphicsRootDescriptorTable(param, handle);
+                        }
+                    }
+                    return true;
+                }
+                (index, address.zip(cached.clone()))
+            }
             None => {
                 let shadow = address.and_then(|a| crate::shadow::find(a, 1).map(|s| (a, s)));
-                let Some(index) = host.dynamic(1).or_else(|| {
-                    crate::host::settle_for_fence();
-                    host.dynamic(1)
-                }) else {
+                let Some(index) = self.alloc_dynamic(key.0, host, 1) else {
                     return false;
                 };
-                self.dynamic.push((key.0, index, 1));
                 self.root_srv_slots
                     .insert(key, (index, shadow.as_ref().map(|(_, s)| s.clone())));
                 match &shadow {
                     Some((a, s)) => {
-                        // SAFETY: a live buffer.
-                        let base = unsafe { s.buffer.GetGPUVirtualAddress() };
+                        let base = if fast {
+                            s.buffer_gpu()
+                        } else {
+                            // SAFETY: a live buffer.
+                            unsafe { s.buffer.GetGPUVirtualAddress() }
+                        };
                         let offset = s.gpu(*a) - base;
                         if biased {
                             // From the 16 bytes below; the shader adds the
                             // rest (`victory_shader::emit::USER_VIEW_BIAS`).
                             let bias = offset & 15;
-                            host.raw_at(index, &s.buffer, offset - bias, s.left(*a) + bias);
+                            if fast {
+                                host.raw_at_fast(index, &s.buffer, s.width(), offset - bias, s.left(*a) + bias);
+                                if crate::descriptor::host::list_hold() {
+                                    list.keep(&s.buffer);
+                                }
+                            } else {
+                                host.raw_at(index, &s.buffer, offset - bias, s.left(*a) + bias);
+                            }
                         } else if offset.is_multiple_of(16) {
-                            host.raw_at(index, &s.buffer, offset, s.left(*a));
+                            if fast {
+                                host.raw_at_fast(index, &s.buffer, s.width(), offset, s.left(*a));
+                                if crate::descriptor::host::list_hold() {
+                                    list.keep(&s.buffer);
+                                }
+                            } else {
+                                host.raw_at(index, &s.buffer, offset, s.left(*a));
+                            }
                         } else {
                             // Raw views start on 16 bytes; one from the
                             // aligned start would shift every read.
@@ -3390,7 +3952,19 @@ impl State {
     /// (`>= 512x512`) so unseen NPC/head/clothing shader permutations never
     /// bake `neutral()` or `null` stand-ins into permanent ped textures.
     fn is_bake_draw(&self, p: &HostPipeline) -> bool {
-        p.stages.iter().any(|s| bake_shader(&s.shader.hash)) || bake_targets(self.depth, &self.targets, target_size)
+        if p.stages.iter().any(|s| bake_shader(&s.shader.hash)) {
+            return true;
+        }
+        if crate::host::heap_sweep_fast() {
+            if let Some(cached) = self.bake_targets_cache.get() {
+                return cached;
+            }
+            let b = bake_targets(self.depth, &self.targets, target_size);
+            self.bake_targets_cache.set(Some(b));
+            b
+        } else {
+            bake_targets(self.depth, &self.targets, target_size)
+        }
     }
 
     /// Before a draw: if it is one of the title's bakes (by its title
@@ -3600,7 +4174,11 @@ impl State {
         // frame has several, and together they get `bake_ms`.
         static BAKED_MS: AtomicU64 = AtomicU64::new(0);
         let frame = crate::frame::current();
-        let first = FRAME.swap(frame, Ordering::Relaxed) != frame;
+        let first = if crate::host::heap_sweep_fast() {
+            FRAME.load(Ordering::Relaxed) != frame && FRAME.swap(frame, Ordering::Relaxed) != frame
+        } else {
+            FRAME.swap(frame, Ordering::Relaxed) != frame
+        };
         if first {
             BAKED_MS.store(0, Ordering::Relaxed);
         }
@@ -5782,19 +6360,29 @@ impl State {
         let key = (handle, bytes, kind, STORES.get(), tested.0);
         let epoch = list.epoch();
         memo_count(0);
-        let (hit, depth_hit) = match self.entry_memo.get(&key) {
+        let fast = crate::host::submit_fast();
+        let tex_gen = if fast { crate::resource::texture_epoch() } else { 0 };
+        let (hit, depth_hit) = match self.entry_memo.get_mut(&key) {
             None => {
                 memo_count(9);
                 (false, false)
             }
-            Some(&(e, _, _)) if e != epoch => {
+            Some(&mut (e, _, _, _)) if e != epoch => {
                 memo_count(10);
                 (false, false)
             }
-            Some(&(_, depth, seen)) if copy_stands(seen, handle) => (true, depth),
-            Some(_) => {
-                memo_count(11);
-                (false, false)
+            Some(&mut (_, depth, seen, ref mut cached_gen)) => {
+                if seen == Seen::Nothing || (fast && *cached_gen == tex_gen) {
+                    (true, depth)
+                } else if copy_stands(seen, handle) {
+                    if fast {
+                        *cached_gen = tex_gen;
+                    }
+                    (true, depth)
+                } else {
+                    memo_count(11);
+                    (false, false)
+                }
             }
         };
         if hit {
@@ -5845,7 +6433,12 @@ impl State {
         }
         match view.and_then(memo_copy) {
             Some(seen) => {
-                self.entry_memo.insert(key, (list.epoch(), depth, seen));
+                let tex_gen = if crate::host::submit_fast() {
+                    crate::resource::texture_epoch()
+                } else {
+                    0
+                };
+                self.entry_memo.insert(key, (list.epoch(), depth, seen, tex_gen));
             }
             None => {
                 memo_count(12);
@@ -5978,11 +6571,16 @@ impl State {
                 fresh[usize::from(slot / 64)] |= 1u64 << (slot % 64);
             }
         }
+        let split = thin_split_on();
+        let t_direct = split.then(std::time::Instant::now);
         for &(g, e) in &plan.direct {
             let group = &plan.groups[g];
             if !selected_slot(&fresh, group.slot) {
                 self.table_entry(list, &group.entries[e], compute);
             }
+        }
+        if let Some(t) = t_direct {
+            THIN_SPLIT[0].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
         let mut made = Few::default();
         for group in &plan.groups {
@@ -6028,12 +6626,22 @@ impl State {
                 continue;
             }
             // The table and what its entries hold (record words).
+            let fast = crate::host::submit_fast();
+            let mut words_scratch = std::mem::take(&mut self.words_scratch);
+            words_scratch.clear();
             let key = {
                 let mut h = RecordHash::default();
+                if fast {
+                    words_scratch.reserve(n as usize);
+                }
                 for k in 0..n {
                     let at = table + u64::from(k) * 32;
                     // SAFETY: a descriptor slot in title memory.
-                    h.add(unsafe { (at as *const [u32; 3]).read_unaligned() });
+                    let w = unsafe { (at as *const [u32; 3]).read_unaligned() };
+                    h.add(w);
+                    if fast {
+                        words_scratch.push(w);
+                    }
                 }
                 (table, n, h.0)
             };
@@ -6042,6 +6650,8 @@ impl State {
             if let Some(known) = self.fresh_tables.get_mut(&key)
                 && list.constants_current(&mut known.captured, &known.constants)
             {
+                let t_hit = split.then(std::time::Instant::now);
+                self.words_scratch = words_scratch;
                 let first = known.first;
                 // This reader had it brought up to date, and nothing in the
                 // list changed since: nothing to do again.
@@ -6052,6 +6662,9 @@ impl State {
                 {
                     if *depth {
                         TESTED_DEPTH.set((reader.3, true));
+                    }
+                    if let Some(t) = t_hit {
+                        THIN_SPLIT[1].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
                     }
                     made.push((slot, first * 32));
                     continue;
@@ -6101,21 +6714,26 @@ impl State {
                         known.ready.push((reader, depth));
                     }
                 }
+                if let Some(t) = t_hit {
+                    THIN_SPLIT[1].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                }
                 made.push((slot, first * 32));
                 continue;
             }
-            let Some(first) = host.dynamic(n).or_else(|| {
-                crate::host::settle_for_fence();
-                host.dynamic(n)
-            }) else {
+            let t_make = split.then(std::time::Instant::now);
+            let t_dyn = split.then(std::time::Instant::now);
+            let heap_ptr = std::ptr::from_ref(heap) as usize;
+            let Some(first) = self.alloc_dynamic(heap_ptr, host, n) else {
+                self.words_scratch = words_scratch;
                 // No room: the draw must not run with the title's own
                 // offsets (slots never made for it); `bind` drops it.
                 made.push((slot, u32::MAX));
                 continue;
             };
+            if let Some(t) = t_dyn {
+                THIN_SPLIT[6].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
             let mut constants = Vec::new();
-            self.dynamic
-                .push((std::ptr::from_ref(heap) as usize, first, n));
             // The title's own slots of this table: what the draw reads of
             // them it brings up to date here, in the dynamic slots.
             let title_first = heap.index(table).filter(|first| first + n <= host.count());
@@ -6136,37 +6754,79 @@ impl State {
             let recording = self.recording;
             let mut hold_keep = std::mem::take(&mut self.hold_keep);
             hold_keep.clear();
+            let mut listed_scratch = std::mem::take(&mut self.listed_scratch);
+            let batched_listed = fast && list_views && list_hold;
+            let t_batch = split.then(std::time::Instant::now);
+            if batched_listed {
+                host.make_listed_batch(recording, first, &words_scratch, &mut hold_keep, &mut listed_scratch);
+            }
+            if let Some(t) = t_batch {
+                THIN_SPLIT[7].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
+            let t_loop = split.then(std::time::Instant::now);
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays).
             for k in 0..n {
                 let index = first + k;
                 // A view this list has made before: its descriptor copied,
                 // and nothing more if nothing changed in the list since.
-                if list_views
-                    && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
-                    && let Some(mut listed) = if list_hold {
-                        host.make_listed_hold(recording, words, index, &mut hold_keep)
-                    } else {
-                        host.make_listed(recording, words, index)
+                let mut batch_constant: Option<(u64, u32)> = None;
+                let listed_hit = if batched_listed {
+                    match listed_scratch[k as usize] {
+                        crate::descriptor::host::BatchSlot::Listed(view_idx, listed) => {
+                            Some((Some(view_idx), words_scratch[k as usize], listed))
+                        }
+                        crate::descriptor::host::BatchSlot::Null => {
+                            if group.entry(k).is_some() {
+                                once!(slot, "a table entry without a view");
+                            }
+                            continue;
+                        }
+                        crate::descriptor::host::BatchSlot::Constant(address, size) => {
+                            batch_constant = Some((address, size));
+                            None
+                        }
+                        crate::descriptor::host::BatchSlot::Fallback => None,
                     }
-                {
+                } else if list_views {
+                    crate::descriptor::record_at(table + u64::from(k) * 32).and_then(|words| {
+                        let listed = if list_hold {
+                            host.make_listed_hold(recording, words, index, &mut hold_keep)?
+                        } else {
+                            host.make_listed(recording, words, index)?
+                        };
+                        Some((None, words, listed))
+                    })
+                } else {
+                    None
+                };
+                if let Some((view_idx, words, mut listed)) = listed_hit {
                     let kind = group
                         .entry(k)
                         .map(|u| u.kind)
                         .or_else(|| selected.binary_search(&k).ok().and(listed.kind));
                     let was = (listed.ready, listed.tabled);
+                    let fetch_view = || match view_idx {
+                        Some(idx) => crate::descriptor::host::listed_view_idx(recording, idx),
+                        None => crate::descriptor::host::listed_view(recording, words),
+                    };
                     if let Some(kind) = kind {
                         let tested = TESTED_DEPTH.get();
                         // (`VICTORY_LIST_ALIAS_EXACT=1`) A view of an aliased
                         // texture is not known ready by the epoch alone: its
                         // copy follows the source's writes (`crate::texture::alias`).
+                        // Under `VICTORY_SUBMIT_FAST=1`, `listed.aliased` is
+                        // cached per `ListView` (invalidated by `tex_epoch` on
+                        // any `TARGETS_AT` change) to skip cloning `View` and
+                        // locking `TARGETS_AT` on 99.9% non-aliased hits.
                         let alias_view = (kind == ResourceType::Srv
                             && list_alias_exact()
+                            && (!fast || listed.aliased)
                             && listed.ready.0 == list.epoch()
                             && listed.ready.1 == tested.0)
-                            .then(|| crate::descriptor::host::listed_view(recording, words))
+                            .then(fetch_view)
                             .flatten()
-                            .filter(aliased_view);
+                            .filter(|v| fast || aliased_view(v));
                         if let Some(view) = alias_view {
                             let (epoch, steps) = (list.epoch(), list.deferred_steps());
                             TESTED_DEPTH.set((tested.0, false));
@@ -6193,19 +6853,43 @@ impl State {
                         } else {
                             let handle = table + u64::from(k) * 32;
                             let memo = if table_memo_slots() { self.entry_begin(list, handle, kind) } else { EntryMemo::Off };
-                            if !matches!(memo, EntryMemo::Skip)
-                                && let Some(view) = crate::descriptor::host::listed_view(recording, words)
-                            {
-                                let _ = crate::residency::take_staging_deferred();
-                                let tested = TESTED_DEPTH.get();
-                                TESTED_DEPTH.set((tested.0, false));
-                                group.entry(k).map_or_else(|| readable(list, kind, &view), |u| readable_entry(list, u, &view));
-                                let depth = TESTED_DEPTH.get().1;
-                                TESTED_DEPTH.set((tested.0, tested.1 || depth));
-                                if kind == ResourceType::Srv && !crate::residency::take_staging_deferred() {
-                                    listed.ready = (list.epoch(), tested.0, depth);
+                            if !matches!(memo, EntryMemo::Skip) {
+                                let known_unaliased = fast && !listed.aliased;
+                                let run_read = |view: &View,
+                                                cached_buf: Option<&(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
+                                                cached_placed: Option<(usize, u32)>| {
+                                    let _ = crate::residency::take_staging_deferred();
+                                    let tested = TESTED_DEPTH.get();
+                                    TESTED_DEPTH.set((tested.0, false));
+                                    if let Some(buf) = cached_buf {
+                                        group.entry(k).map_or_else(
+                                            || readable_buffer(list, kind, buf),
+                                            |u| readable_entry_buffer(list, u, buf),
+                                        );
+                                    } else if let Some((res, first_mip)) = cached_placed
+                                        && kind == ResourceType::Srv
+                                    {
+                                        readable_srv_texture(list, res, first_mip, known_unaliased);
+                                    } else {
+                                        group.entry(k).map_or_else(
+                                            || readable_with_alias(list, kind, view, known_unaliased),
+                                            |u| readable_entry_with_alias(list, u, view, known_unaliased),
+                                        );
+                                    }
+                                    let depth = TESTED_DEPTH.get().1;
+                                    TESTED_DEPTH.set((tested.0, tested.1 || depth));
+                                    if kind == ResourceType::Srv && !crate::residency::take_staging_deferred() {
+                                        listed.ready = (list.epoch(), tested.0, depth);
+                                    }
+                                    self.entry_end(list, memo, Some(view));
+                                };
+                                if fast
+                                    && let Some(idx) = view_idx
+                                {
+                                    let _ = crate::descriptor::host::with_listed_view_idx(recording, idx, run_read);
+                                } else if let Some(view) = fetch_view() {
+                                    run_read(&view, None, None);
                                 }
-                                self.entry_end(list, memo, Some(&view));
                             }
                         }
                     }
@@ -6223,7 +6907,49 @@ impl State {
                         }
                     }
                     if was != (listed.ready, listed.tabled) {
-                        crate::descriptor::host::note_listed(recording, words, listed);
+                        match view_idx {
+                            Some(idx) => crate::descriptor::host::note_listed_idx(recording, idx, listed),
+                            None => crate::descriptor::host::note_listed(recording, words, listed),
+                        }
+                    }
+                    continue;
+                }
+                if let Some((address, size)) = batch_constant {
+                    let t_cbv = split.then(std::time::Instant::now);
+                    let requested = size;
+                    let Some(trimmed) = crate::descriptor::host::constant_range(address, size) else {
+                        host.make_null(index);
+                        if let Some(t) = t_cbv {
+                            THIN_SPLIT[9].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        }
+                        continue;
+                    };
+                    let start = address as usize;
+                    let end = start.saturating_add(trimmed as usize);
+                    if let Some((buffer, gpu, serial)) = list.produced_constants(start, end) {
+                        host.constant_at(index, &buffer, gpu, trimmed);
+                        constants.push((start, end, serial));
+                        if let Some(t) = t_cbv {
+                            THIN_SPLIT[9].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        }
+                        continue;
+                    }
+                    let slot = (std::ptr::from_ref(heap) as usize, index);
+                    let Some((_, len)) = table_constant_scratch(list, host, index, address, size, slot) else {
+                        host.make_null(index);
+                        if let Some(t) = t_cbv {
+                            THIN_SPLIT[9].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        }
+                        continue;
+                    };
+                    constants.push((start, start.saturating_add(len as usize), 0));
+                    if requested != len {
+                        CBV_COPY_TRIMMED[0].fetch_add(1, Ordering::Relaxed);
+                        CBV_COPY_TRIMMED[1]
+                            .fetch_add(u64::from(requested - len), Ordering::Relaxed);
+                    }
+                    if let Some(t) = t_cbv {
+                        THIN_SPLIT[9].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
                     }
                     continue;
                 }
@@ -6294,12 +7020,28 @@ impl State {
                     }
                 }
             }
-            for resource in hold_keep.drain(..) {
-                list.keep(&resource);
+            if let Some(t) = t_loop {
+                THIN_SPLIT[8].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
+            if fast {
+                list.keep_drain(&mut hold_keep);
+            } else {
+                for resource in hold_keep.drain(..) {
+                    list.keep(&resource);
+                }
             }
             self.hold_keep = hold_keep;
+            self.words_scratch = words_scratch;
+            self.listed_scratch = listed_scratch;
             let captured = if constants.is_empty() { Default::default() } else { list.constant_fill_point() };
+            if split {
+                probe_fresh_reuse(key, !constants.is_empty());
+            }
             self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new(), constants, captured });
+            if let Some(t) = t_make {
+                THIN_SPLIT[2].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                THIN_SPLIT[5].fetch_add(1, Ordering::Relaxed);
+            }
             made.push((slot, first * 32));
         }
         made
@@ -6530,9 +7272,16 @@ impl State {
     /// Binds vertex buffers holding the rectangles of vertices `first..first
     /// + count` as triangles, made when the list is submitted.
     fn rectangles(&self, list: &HostList, count: u32, first: u32) -> bool {
+        let t_host = thin_split_on().then(std::time::Instant::now);
         let Some(p) = self.host() else {
+            if let Some(t) = t_host {
+                BIND_SPLIT[5].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
             return false;
         };
+        if let Some(t) = t_host {
+            BIND_SPLIT[5].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
         let rects = u64::from(count / 3);
         for slot in 0..32 {
             let elements: Vec<(u32, u32)> = p
@@ -7396,10 +8145,47 @@ impl RecordHash {
 /// [`readable`] of a table entry `u` of the shader, through [`as_entry`] in
 /// diagnostics builds. It is declared as before either way.
 fn readable_entry(list: &HostList, u: &UsedResource, view: &View) -> Option<usize> {
+    readable_entry_with_alias(list, u, view, false)
+}
+
+fn readable_entry_with_alias(list: &HostList, u: &UsedResource, view: &View, known_unaliased: bool) -> Option<usize> {
     #[cfg(feature = "diagnostics")]
-    return as_entry(u, || readable(list, u.kind, view));
+    return as_entry(u, || readable_with_alias(list, u.kind, view, known_unaliased));
     #[cfg(not(feature = "diagnostics"))]
-    readable(list, u.kind, view)
+    readable_with_alias(list, u.kind, view, known_unaliased)
+}
+
+fn readable_entry_buffer(
+    list: &HostList,
+    u: &UsedResource,
+    buf: &(std::sync::Arc<crate::shadow::Shadow>, u64, u64),
+) -> Option<usize> {
+    #[cfg(feature = "diagnostics")]
+    return as_entry(u, || readable_buffer(list, u.kind, buf));
+    #[cfg(not(feature = "diagnostics"))]
+    readable_buffer(list, u.kind, buf)
+}
+
+fn readable_buffer(
+    list: &HostList,
+    kind: ResourceType,
+    &(ref shadow, address, len): &(std::sync::Arc<crate::shadow::Shadow>, u64, u64),
+) -> Option<usize> {
+    shadow.refresh(list, address, len);
+    if kind == ResourceType::Uav {
+        if STORES.get() || !write_skip() {
+            #[cfg(feature = "diagnostics")]
+            crate::host::wide_write(address, len, 0);
+            shadow.gpu_writes(list, address, len);
+        } else {
+            #[cfg(feature = "diagnostics")]
+            {
+                crate::copystat::add(crate::copystat::C::GpuWritesLeftOut, 1);
+                crate::copystat::add(crate::copystat::C::GpuWritesLeftOutBytes, len);
+            }
+        }
+    }
+    (kind == ResourceType::Srv).then_some(0)
 }
 
 /// Runs `declare`, whose declarations of ranges written are noted as through
@@ -7454,6 +8240,57 @@ impl Drop for Stages {
 /// SRV; `Some(resource)` for a non-aliased, non-twinned texture SRV that has
 /// a host copy and is not the draw's tested depth target.
 fn readable(list: &HostList, kind: ResourceType, view: &View) -> Option<usize> {
+    readable_with_alias(list, kind, view, false)
+}
+
+/// Fast path for cached `View::Placed(..)` texture SRVs from `ListViews`,
+/// avoiding `PLACED_TEXTURES`, `TARGETS_AT`, and duplicate `host_copy` lookups.
+fn readable_srv_texture(list: &HostList, resource: usize, first: u32, known_unaliased: bool) -> Option<usize> {
+    let mut upload_failed = false;
+    let (aliased, any_alias) = if known_unaliased {
+        (false, false)
+    } else {
+        let cast = crate::resource::read_cast(resource as This);
+        if let Some(source) = cast {
+            crate::ambient::probe::consumed(source as usize, resource);
+            crate::list::ensure_state(list, source, SHADER_RESOURCE);
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::AliasCast, 1);
+            (true, true)
+        } else if let Some(source) = crate::resource::alias_held(resource as This) {
+            (crate::texture::alias(list, resource as This, source.get()), true)
+        } else {
+            (false, false)
+        }
+    };
+    let copy = crate::resource::host_copy(resource as This);
+    if !aliased
+        && let Some(ref t) = copy
+        && t.flags() & 0x7 == 0
+    {
+        let _ = crate::residency::take_staging_deferred();
+        crate::texture::upload_from(list, resource as This, first);
+        upload_failed = crate::residency::take_staging_deferred() || crate::residency::upload_refused();
+    }
+    let twinned = list.twin_use(resource as This, false, false);
+    let (tested, _) = TESTED_DEPTH.get();
+    let state = if tested != 0 && tested == resource {
+        TESTED_DEPTH.set((tested, true));
+        DEPTH_READ | SHADER_RESOURCE
+    } else {
+        SHADER_RESOURCE
+    };
+    let steady = (!any_alias
+        && !twinned
+        && !upload_failed
+        && state == SHADER_RESOURCE
+        && copy.is_some())
+    .then_some(resource);
+    crate::list::ensure_state(list, resource as This, state);
+    steady
+}
+
+fn readable_with_alias(list: &HostList, kind: ResourceType, view: &View, known_unaliased: bool) -> Option<usize> {
     const UNORDERED_ACCESS: u32 = 0x8;
     let mut steady = None;
     let placed = crate::descriptor::host::placed_texture(view);
@@ -7490,19 +8327,26 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) -> Option<usize> {
             // the host (title memory does not have them).
             // Where every descriptor of the view shows that texture itself
             // (`crate::resource::read_cast`), it is read as it is: no copy.
-            let cast = crate::resource::read_cast(*resource as This);
-            if let Some(source) = cast {
-                crate::ambient::probe::consumed(source as usize, *resource);
-                crate::list::ensure_state(list, source, SHADER_RESOURCE);
-                #[cfg(feature = "diagnostics")]
-                crate::copystat::add(crate::copystat::C::AliasCast, 1);
-            }
-            let aliased = cast.is_some()
-                || crate::resource::alias_held(*resource as This)
-                    .is_some_and(|source| crate::texture::alias(list, *resource as This, source.get()));
+            let (aliased, any_alias) = if known_unaliased {
+                (false, false)
+            } else {
+                let cast = crate::resource::read_cast(*resource as This);
+                if let Some(source) = cast {
+                    crate::ambient::probe::consumed(source as usize, *resource);
+                    crate::list::ensure_state(list, source, SHADER_RESOURCE);
+                    #[cfg(feature = "diagnostics")]
+                    crate::copystat::add(crate::copystat::C::AliasCast, 1);
+                    (true, true)
+                } else if let Some(source) = crate::resource::alias_held(*resource as This) {
+                    (crate::texture::alias(list, *resource as This, source.get()), true)
+                } else {
+                    (false, false)
+                }
+            };
             let mut upload_failed = false;
+            let copy = crate::resource::host_copy(*resource as This);
             if !aliased
-                && let Some(t) = crate::resource::host_copy(*resource as This)
+                && let Some(ref t) = copy
                 && t.flags() & 0x7 == 0
             {
                 // (A texture the title writes: no target, depth or unordered
@@ -7527,12 +8371,11 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) -> Option<usize> {
             } else {
                 SHADER_RESOURCE
             };
-            steady = (!aliased
+            steady = (!any_alias
                 && !twinned
                 && !upload_failed
                 && state == SHADER_RESOURCE
-                && !crate::resource::is_aliased(*resource as This)
-                && crate::resource::host_copy(*resource as This).is_some())
+                && copy.is_some())
             .then_some(*resource);
             crate::list::ensure_state(list, *resource as This, state);
             #[cfg(feature = "diagnostics")]

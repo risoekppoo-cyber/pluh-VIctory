@@ -97,3 +97,9 @@ This got past the first shader only to stop at the second.
 
 DLSS, frame generation (DLSS or FSR 3), HDR, other cards and drivers, and long
 play sessions.
+
+## Related
+
+`docs/xmem-linux-nvidia.md` reads the public VIctory-xmem project's RADV,
+vkd3d-proton, dxil-spirv and Wine patches, and says which parts reach a 5080
+under Windows, which reach NVK, and which reach neither.

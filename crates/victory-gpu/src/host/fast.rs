@@ -37,6 +37,10 @@ pub(super) type Span = (Arc<crate::shadow::Shadow>, usize, usize);
 /// The largest, 174 MiB, was 0.32 ms an item (measured).
 const LONG: usize = 1 << 20;
 
+/// With `VICTORY_FAST_PREP=1`, only very large spans (>= 8 MiB) are claimed
+/// individually so 1-4 MiB mostly-unchanged spans stay batched.
+const LONG_FAST_PREP: usize = 8 << 20;
+
 /// The most items of the rest one claim takes.
 pub(super) const BLOCK: usize = 64;
 
@@ -88,13 +92,110 @@ pub(super) fn at_once(fast: bool, spans: Vec<Span>, due: Vec<Arc<crate::texture:
         });
         return Claims { claims: items, long: 0 };
     }
+    let fast_prep = crate::watch::fast_prep();
+    let long_min = if fast_prep { LONG_FAST_PREP } else { LONG };
     let weights = due
         .iter()
         .map(|t| if t.likely_read() { t.read_len().max(1) as u64 } else { 0 })
-        .chain(spans.iter().map(|(_, from, to)| span_weight(*from, *to)));
+        .chain(spans.iter().map(|(_, from, to)| span_weight_min(*from, *to, long_min)));
     let plan = Plan::new(weights, crate::shadow::helpers() + 1);
     let claims = Claims { claims: plan.claims(), long: plan.long };
     let textures = due.len();
+    #[cfg(not(feature = "diagnostics"))]
+    if fast_prep && many {
+        let split = super::submit_split_on();
+        run_batched(plan, move |claim, tally| {
+            use crate::shadow::NothingNewPrep;
+            let t0 = split.then(std::time::Instant::now);
+            let mut floor_checks = [(0usize, 0usize, 0usize, 0u64); BLOCK];
+            let mut n_floor = 0usize;
+            let mut fallbacks = [0usize; BLOCK];
+            let mut n_fallback = 0usize;
+            let mut updates = [0usize; BLOCK];
+            let mut n_update = 0usize;
+            let mut tex_items = [0usize; BLOCK];
+            let mut n_tex = 0usize;
+
+            for &idx in claim {
+                let Some(si) = idx.checked_sub(textures) else {
+                    tex_items[n_tex] = idx;
+                    n_tex += 1;
+                    continue;
+                };
+                let (shadow, from, to) = &spans[si];
+                match shadow.nothing_new_prep(*from, *to - *from) {
+                    NothingNewPrep::Clean => tally.dropped += 1,
+                    NothingNewPrep::Dirty => {
+                        updates[n_update] = si;
+                        n_update += 1;
+                    }
+                    NothingNewPrep::CheckFloor { from, to, floor } => {
+                        floor_checks[n_floor] = (si, from, to, floor);
+                        n_floor += 1;
+                    }
+                    NothingNewPrep::Fallback => {
+                        fallbacks[n_fallback] = si;
+                        n_fallback += 1;
+                    }
+                }
+            }
+            if n_floor > 0 {
+                let j = crate::watch::journal_read();
+                for &(si, from, to, floor) in &floor_checks[..n_floor] {
+                    match crate::watch::nothing_new_floor_status(&j, from, to, floor) {
+                        crate::watch::FloorCheck::Clean => tally.dropped += 1,
+                        crate::watch::FloorCheck::Uncovered => {
+                            updates[n_update] = si;
+                            n_update += 1;
+                        }
+                        crate::watch::FloorCheck::CheckPages => {
+                            fallbacks[n_fallback] = si;
+                            n_fallback += 1;
+                        }
+                    }
+                }
+            }
+            for &si in &fallbacks[..n_fallback] {
+                let (shadow, from, to) = &spans[si];
+                if shadow.nothing_new(*from, *to - *from) {
+                    tally.dropped += 1;
+                } else {
+                    updates[n_update] = si;
+                    n_update += 1;
+                }
+            }
+            let t1 = t0.map(|t| {
+                super::CARD_SUB_SPLIT[8].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                std::time::Instant::now()
+            });
+            for &si in &updates[..n_update] {
+                let (shadow, from, to) = &spans[si];
+                let (us, copied) = update_quiet(shadow, *from, *to);
+                tally.preparing[0] += us;
+                tally.preparing[1] += copied as u64;
+            }
+            let t2 = t1.map(|t| {
+                if n_update > 0 {
+                    super::CARD_SUB_SPLIT[9].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                }
+                std::time::Instant::now()
+            });
+            for &ti in &tex_items[..n_tex] {
+                texture_item(&due[ti], |t| {
+                    let (us, read) = t.refresh_quiet();
+                    tally.preparing[2] += us;
+                    tally.preparing[3] += read as u64;
+                    read
+                });
+            }
+            if let Some(t) = t2
+                && n_tex > 0
+            {
+                super::CARD_SUB_SPLIT[10].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
+        });
+        return claims;
+    }
     run(plan, move |i, tally| {
         let Some(i) = i.checked_sub(textures) else {
             texture_item(&due[i], |t| {
@@ -144,18 +245,19 @@ pub(super) fn texture_item(staging: &crate::texture::Staging, refresh: impl FnOn
 }
 
 /// A copy's item's weight: its span's bytes if long, else 0 (the rest).
-fn span_weight(from: usize, to: usize) -> u64 {
+fn span_weight_min(from: usize, to: usize, long_min: usize) -> u64 {
     let len = to.saturating_sub(from);
-    if len >= LONG { len as u64 } else { 0 }
+    if len >= long_min { len as u64 } else { 0 }
 }
 
 /// `Batch::update_us` with the shared counters left to the caller: its
 /// microseconds and the bytes copied.
 fn update_quiet(shadow: &crate::shadow::Shadow, from: usize, to: usize) -> (u64, usize) {
-    let started = std::time::Instant::now();
+    let timed = !crate::watch::fast_prep() || super::fine_timers();
+    let started = timed.then(std::time::Instant::now);
     let _one = crate::timeline::span("a copy's refresh");
     let copied = shadow.update(from, to - from);
-    let us = started.elapsed().as_micros() as u64;
+    let us = started.map_or(0, |s| s.elapsed().as_micros() as u64);
     #[cfg(feature = "diagnostics")]
     crate::copystat::range(from, to - from, us, 0);
     (us, copied)
@@ -251,6 +353,17 @@ pub(super) fn run(plan: Plan, work: impl Fn(usize, &mut Tally) + Send + Sync + '
         for &i in plan.claim(c) {
             work(i, &mut tally);
         }
+        tally.add();
+    });
+}
+
+#[cfg(not(feature = "diagnostics"))]
+fn run_batched(plan: Plan, work: impl Fn(&[usize], &mut Tally) + Send + Sync + 'static) {
+    let plan = Arc::new(plan);
+    let claims = plan.claims();
+    crate::shadow::wide_each(claims, move |c| {
+        let mut tally = Tally::default();
+        work(plan.claim(c), &mut tally);
         tally.add();
     });
 }

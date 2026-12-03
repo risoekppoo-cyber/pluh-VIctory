@@ -494,6 +494,14 @@ impl Drop for SyncedHeaps {
 /// few hundred views made by calls; without it those host slots stayed
 /// null, or went on showing what they showed before.
 /// `VICTORY_HEAP_SYNC=0`: not done, as before. [`SYNCED`] counts.
+/// Whether incremental shader heap sync skips empty heaps, avoids thread-pool
+/// wakeups for single-chunk batches, and skips redundant `copied_before` locks
+/// (`VICTORY_HEAP_SYNC_FAST=1`, off by default).
+pub(crate) fn heap_sync_fast() -> bool {
+    crate::asked_for!("VICTORY_HEAP_SYNC_FAST")
+}
+
+/// Mirrors title-written descriptor heap pages into host shader-visible heaps.
 #[cfg(windows)]
 pub(crate) fn sync_heaps() {
     use std::sync::atomic::Ordering::Relaxed;
@@ -525,24 +533,37 @@ pub(crate) fn sync_heaps() {
         let mirrored_count = heap.desc.count.min(host.count());
         // The records of some frames ago that no draw read through a table
         // since: a shader may pick them by index.
+        let fast_sync = heap_sync_fast();
         let before = host.copied_before(frame);
-        let of_tables = std::sync::atomic::AtomicU64::new(0);
         let (pages_a_job, records_a_job) = sync_jobs();
-        let phase = crate::timeline::span("the heaps' records: those that waited");
-        crate::land::each_view(true, before.len().div_ceil(records_a_job), &|n| {
-            for &index in before.chunks(records_a_job).nth(n).unwrap_or_default() {
-                if host.copied_tabled(index, frame) {
-                    of_tables.fetch_add(1, Relaxed);
-                } else {
-                    host.mirror(index, start + u64::from(index) * step, false);
+        if !before.is_empty() {
+            let of_tables = std::sync::atomic::AtomicU64::new(0);
+            let phase = crate::timeline::span("the heaps' records: those that waited");
+            if fast_sync && before.len() <= records_a_job {
+                for &index in &before {
+                    if host.copied_tabled(index, frame) {
+                        of_tables.fetch_add(1, Relaxed);
+                    } else {
+                        host.mirror(index, start + u64::from(index) * step, false);
+                    }
                 }
+            } else {
+                crate::land::each_view(true, before.len().div_ceil(records_a_job), &|n| {
+                    for &index in before.chunks(records_a_job).nth(n).unwrap_or_default() {
+                        if host.copied_tabled(index, frame) {
+                            of_tables.fetch_add(1, Relaxed);
+                        } else {
+                            host.mirror(index, start + u64::from(index) * step, false);
+                        }
+                    }
+                });
             }
-        });
-        phase.end();
-        let of_tables = of_tables.into_inner();
-        tabled += of_tables;
-        mirrored += before.len() as u64 - of_tables;
-        kinds[4] += before.len() as u64 - of_tables;
+            phase.end();
+            let of_tables = of_tables.into_inner();
+            tabled += of_tables;
+            mirrored += before.len() as u64 - of_tables;
+            kinds[4] += before.len() as u64 - of_tables;
+        }
         // Those of the changed pages, made together at the end.
         let mut make: Vec<u32> = Vec::new();
         let began = std::time::Instant::now();
@@ -550,6 +571,9 @@ pub(crate) fn sync_heaps() {
         let taken = written.take(start as usize, end as usize);
         phase.end();
         spent[0] += since(began);
+        if fast_sync && taken.is_empty() {
+            continue;
+        }
         let mut parts: Vec<(usize, usize)> = Vec::new();
         for (range_from, range_end) in taken {
             let mut page = range_from & !(crate::watch::PAGE - 1);
@@ -699,11 +723,17 @@ pub(crate) fn sync_heaps() {
         spent[1] += since(began);
         let began = std::time::Instant::now();
         let phase = crate::timeline::span("the heaps' records: made");
-        crate::land::each_view(true, make.len().div_ceil(records_a_job), &|n| {
-            for &index in make.chunks(records_a_job).nth(n).unwrap_or_default() {
+        if fast_sync && make.len() <= records_a_job {
+            for &index in &make {
                 host.mirror(index, start + u64::from(index) * step, false);
             }
-        });
+        } else if !make.is_empty() {
+            crate::land::each_view(true, make.len().div_ceil(records_a_job), &|n| {
+                for &index in make.chunks(records_a_job).nth(n).unwrap_or_default() {
+                    host.mirror(index, start + u64::from(index) * step, false);
+                }
+            });
+        }
         phase.end();
         spent[2] += since(began);
         if !wait.is_empty() {
@@ -1013,6 +1043,9 @@ pub(crate) fn constant_slots(buffer: &windows::Win32::Graphics::Direct3D12::ID3D
         return;
     }
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let fast = crate::host::submit_fast();
+    // SAFETY: a live buffer.
+    let buffer_gpu = if fast { unsafe { buffer.GetGPUVirtualAddress() } } else { 0 };
     let mut last: Option<(usize, Option<&host::HostHeap>)> = None;
     for (heap, index, gpu, size) in slots {
         let host = match last {
@@ -1030,7 +1063,11 @@ pub(crate) fn constant_slots(buffer: &windows::Win32::Graphics::Direct3D12::ID3D
             }
         };
         if let Some(host) = host {
-            host.constant_at(index, buffer, gpu, size);
+            if fast {
+                host.constant_at_gpu(index, buffer, buffer_gpu, gpu, size);
+            } else {
+                host.constant_at(index, buffer, gpu, size);
+            }
         }
     }
 }
@@ -1271,7 +1308,7 @@ fn ownerless_cap() -> usize {
             .unwrap_or(1 << 20)
     })
 }
-const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
+pub(crate) const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
 /// A record is the tag and two words, `i` and `generation` (the host keeps
 /// them as one 64-bit key per slot). The top two bits of `generation` say
@@ -1863,6 +1900,15 @@ fn wait_for(resource: usize, handle: u64) {
     if many || crate::resource::small_unordered_view(resource as This) {
         // Makes it, and notes it made.
         let _ = crate::resource::host_copy(resource as This);
+        // `host_copy` notes a making only when it makes one: another thread
+        // may have made this copy between the note above and that call, and
+        // that thread's making may have been taken by `make_waiting` before
+        // this slot was noted. Note it again then, so the slot is not left
+        // showing nothing for the rest of the run: a resource noted twice
+        // only has `make_waiting` find its list gone the second time.
+        if crate::resource::made_copy(resource as This).is_some() {
+            texture_made(resource);
+        }
     } else if !crate::resource::host_waits(resource as This) {
         // Made by another thread since the slot was looked at: that making
         // may have been taken by `make_waiting` before this slot was noted.
@@ -1992,6 +2038,26 @@ fn record(handle: u64, view: View) {
     mirror(handle);
 }
 
+static VIEWS_FORGOTTEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Monotonic epoch bumped whenever [`forget`] invalidates at least one view
+/// entry of a released title resource.
+pub(crate) fn views_forgotten_epoch() -> u64 {
+    VIEWS_FORGOTTEN.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Lock-free 64-bit record key `(generation << 32) | index` from a guest
+/// descriptor slot if its tag is [`VIEW_TAG`].
+#[inline]
+pub(crate) fn slot_record_key(handle: u64) -> Option<u64> {
+    if handle == 0 {
+        return None;
+    }
+    // SAFETY: caller passes a live descriptor slot in title memory.
+    let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+    (tag == VIEW_TAG).then(|| u64::from(generation) << 32 | u64::from(i))
+}
+
 /// The title released `resource`: the views naming it go stale.
 pub(crate) fn forget(resource: usize) {
     #[cfg(windows)]
@@ -2003,6 +2069,7 @@ pub(crate) fn forget(resource: usize) {
     let Some(entries) = views.by_resource.remove(&resource) else {
         return;
     };
+    let mut forgot_any = false;
     for i in entries {
         let (view, generation) = views.list[i as usize].clone();
         // Entries freed through a view's other resource may hold another
@@ -2016,6 +2083,57 @@ pub(crate) fn forget(resource: usize) {
         // The view's other resource (a counter) keeps a stale entry, which
         // `forget` of that resource skips.
         views.free.push(i);
+        if view.is_buffer() {
+            forgot_any = true;
+        }
+    }
+    if forgot_any {
+        VIEWS_FORGOTTEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Checks whether a packed descriptor record key `(generation << 32) | i` is
+/// still live in `VIEWS` without cloning `View`.
+pub(crate) fn key_is_live(key: u64) -> bool {
+    let i = key as u32;
+    let generation = (key >> 32) as u32;
+    match generation >> KIND_SHIFT {
+        0 => {
+            let views = views_read();
+            views.list.get(i as usize).is_some_and(|(_, cur)| *cur == generation)
+        }
+        CONSTANT | PLACED | RAW => true,
+        _ => false,
+    }
+}
+
+/// Runs `f` while holding a single `VIEWS.read()` lock, supplying a zero-clone
+/// liveness predicate for packed descriptor keys `(generation << 32) | i`.
+pub(crate) fn with_live_check<R>(f: impl FnOnce(&dyn Fn(u64) -> bool) -> R) -> R {
+    let views = views_read();
+    let check = |key: u64| -> bool {
+        let i = key as u32;
+        let generation = (key >> 32) as u32;
+        match generation >> KIND_SHIFT {
+            0 => views.list.get(i as usize).is_some_and(|(_, cur)| *cur == generation),
+            CONSTANT | PLACED | RAW => true,
+            _ => false,
+        }
+    };
+    f(&check)
+}
+
+/// Fast lock-free decode for inline-encoded `View::Constant` records without
+/// hashing into `ListViews` or touching `VIEWS`.
+#[inline]
+pub(crate) fn inline_constant(i: u32, generation: u32) -> Option<(u64, u32)> {
+    if generation >> KIND_SHIFT == CONSTANT {
+        match constant_of(i, generation) {
+            View::Constant(address, size) => Some((address, size)),
+            _ => None,
+        }
+    } else {
+        None
     }
 }
 

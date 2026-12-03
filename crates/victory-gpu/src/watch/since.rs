@@ -80,6 +80,9 @@ pub(crate) struct Answer {
 /// [`Answer`]'s lists of `[first, last)` from journal `j`: the named ones
 /// if `since` is not 0, every page if `all` or if the named could not be had.
 pub(super) fn answer(j: &super::Journal, first: usize, last: usize, now: u64, since: u64, all: bool) -> Answer {
+    if !all && since > 0 && crate::host::submit_fast() && j.notes.super_all_at_or_below(first, last, since) {
+        return Answer { now, all: None, named: Some(Vec::new()) };
+    }
     let named = if since > 0 {
         j.by_asking.read().unwrap_or_else(|e| e.into_inner()).since(first, last, since)
     } else {
@@ -99,6 +102,9 @@ pub(super) fn answer_held(
     since: u64,
     all: bool,
 ) -> Answer {
+    if !all && since > 0 && crate::host::submit_fast() && j.notes.super_all_at_or_below(first, last, since) {
+        return Answer { now, all: None, named: Some(Vec::new()) };
+    }
     let named = if since > 0 {
         j.by_asking.read().unwrap_or_else(|e| e.into_inner()).since(first, last, since)
     } else {

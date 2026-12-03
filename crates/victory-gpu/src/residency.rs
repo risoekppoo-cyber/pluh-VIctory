@@ -1008,6 +1008,7 @@ mod tests {
             return;
         }
         let _tier_lock = lock_tiers_for_test();
+        let _sparse_lock = crate::sparse_buf::lock_for_test();
         reset_tiers_for_test();
         struct ResetTiersOnDrop;
         impl Drop for ResetTiersOnDrop {

@@ -840,6 +840,9 @@ pub(crate) fn bound(this: This) {
         return;
     }
     let p = pipeline(this);
+    if crate::host::heap_sweep_fast() && p.bound.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
     if p.bound.swap(true, std::sync::atomic::Ordering::Relaxed) {
         return;
     }
@@ -877,6 +880,23 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
 ///   pipeline declares for its slot (`host::formats_differ`), returns the host
 ///   pipeline made for the bound formats (`VICTORY_TARGET_VARIANTS`).
 #[cfg(windows)]
+static PRECOMP_LOCK: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+#[cfg(windows)]
+pub(crate) fn precomp_split_line(frames: f64) {
+    if frames <= 0.0 {
+        return;
+    }
+    let calls = PRECOMP_LOCK[0].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames;
+    let ms = PRECOMP_LOCK[1].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / (frames * 1_000_000.0);
+    tracing::info!(
+        "pipeline precomp lock per frame (VICTORY_THIN_SPLIT=1, all threads): {:.0} calls in {:.2} ms",
+        calls,
+        ms
+    );
+}
+
+#[cfg(windows)]
 pub(crate) fn host_pipeline_for<'a>(this: This, formats: &Formats) -> Option<&'a host::HostPipeline> {
     if this.is_null() {
         return None;
@@ -884,6 +904,7 @@ pub(crate) fn host_pipeline_for<'a>(this: This, formats: &Formats) -> Option<&'a
     let p = pipeline(this);
     if let Some(v) = p.variants.as_ref() {
         let formats = formats.for_precompiled(p.shaders.first()?.stage);
+        let t_lock = crate::draw::thin_split_on().then(std::time::Instant::now);
         let pending: *const Arc<make::Pending> = {
             let mut made = v.made.lock().unwrap_or_else(|e| e.into_inner());
             let entry = made.entry(formats).or_insert_with(|| {
@@ -928,6 +949,10 @@ pub(crate) fn host_pipeline_for<'a>(this: This, formats: &Formats) -> Option<&'a
             });
             &**entry
         };
+        if let Some(t) = t_lock {
+            PRECOMP_LOCK[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            PRECOMP_LOCK[1].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
         // SAFETY: the box is kept, unmoved, for as long as the title pipeline
         // lives (entries are never removed), as the pipeline itself is.
         return make::ready(unsafe { &*pending });

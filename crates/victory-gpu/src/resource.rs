@@ -1619,8 +1619,70 @@ pub(crate) fn want_level(this: This, first: u32) {
     HELD[2].fetch_add(1, Relaxed);
     if let Some(old) = made.take() {
         r.host.ready.store(false, std::sync::atomic::Ordering::Release);
+        bump_texture_epoch();
         REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
     }
+}
+
+/// Monotonic epoch bumped whenever any texture's host copy (`r.host.made`) or
+/// placed/writable texture table (`PLACED_TEXTURES`, `TARGETS_AT`) mutates.
+/// Allows `State::entry_memo` (`VICTORY_TABLE_MEMO=1` + `VICTORY_SUBMIT_FAST=1`)
+/// to validate cached texture entries with a single atomic load instead of
+/// acquiring texture locks on every draw.
+#[cfg(windows)]
+static TEXTURE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Monotonic epoch bumped ONLY when an existing host texture is replaced,
+/// evicted, dropped while ready, or overridden in `PLACED_TEXTURES`/`TARGETS_AT`
+/// (not on brand-new lazy texture first-creation). Used by `ListViews` under
+/// `VICTORY_SUBMIT_FAST=1` to avoid wiping all 4 threads' descriptor caches
+/// when streaming in new textures.
+#[cfg(windows)]
+static TEXTURE_INVALIDATED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Monotonic epoch bumped whenever `TARGETS_AT` mutates (new render target or
+/// synthetic placed UAV inserted/removed). Allows `ListViews` to lazily refresh
+/// `listed.aliased` on texture hits without wiping the entire descriptor cache.
+#[cfg(windows)]
+static TARGETS_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[cfg(windows)]
+#[inline]
+pub(crate) fn texture_epoch() -> u64 {
+    TEXTURE_EPOCH.load(std::sync::atomic::Ordering::Acquire)
+}
+
+#[cfg(windows)]
+#[inline]
+pub(crate) fn texture_invalidated_epoch() -> u64 {
+    TEXTURE_INVALIDATED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+#[cfg(windows)]
+#[inline]
+pub(crate) fn targets_epoch() -> u64 {
+    TARGETS_EPOCH.load(std::sync::atomic::Ordering::Acquire)
+}
+
+#[cfg(windows)]
+#[inline]
+fn bump_texture_epoch() {
+    TEXTURE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+    TEXTURE_INVALIDATED.fetch_add(1, std::sync::atomic::Ordering::Release);
+    TARGETS_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
+#[cfg(windows)]
+#[inline]
+fn bump_targets_epoch() {
+    TEXTURE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+    TARGETS_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
+#[cfg(windows)]
+#[inline]
+fn bump_texture_epoch_created() {
+    TEXTURE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
 }
 
 /// Counts for the memory line: host copies of textures the title fills
@@ -1668,8 +1730,8 @@ impl Drop for Held {
 /// title places in that memory in another format shows ([`alias_of`]). A
 /// texture leaves the table before it is freed.
 #[cfg(windows)]
-static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, Vec<usize>>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
+static TARGETS_AT: std::sync::RwLock<std::collections::BTreeMap<u64, Vec<usize>>> =
+    std::sync::RwLock::new(std::collections::BTreeMap::new());
 
 /// For `this`, a texture made for a view the title placed in memory
 /// ([`texture_at`]): the title texture the host writes that lies in the
@@ -1741,7 +1803,7 @@ fn alias_with<R>(this: This, found: impl FnOnce(This) -> R) -> Option<R> {
         return None;
     }
     // Under the table's lock: a texture leaves it before it is freed.
-    let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+    let targets = TARGETS_AT.read().unwrap_or_else(|e| e.into_inner());
     let other = *targets.get(&(r.data() as u64))?.last()? as This;
     let o = resource(other);
     const DEPTH: u32 = 0x2;
@@ -1793,7 +1855,7 @@ fn alias_with<R>(this: This, found: impl FnOnce(This) -> R) -> Option<R> {
 #[cfg(windows)]
 fn placed_inside_target(address: u64, this: This) {
     let hit = {
-        let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+        let targets = TARGETS_AT.read().unwrap_or_else(|e| e.into_inner());
         targets
             .range(..address)
             .next_back()
@@ -2267,6 +2329,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         KINDS[6].fetch_add(1, Relaxed);
         *made = Some((std::sync::Arc::new(host), twin));
         r.host.ready.store(true, std::sync::atomic::Ordering::Release);
+        bump_texture_epoch_created();
         // Slots the title wrote with views of it while it had no host copy
         // are made before the next submission runs.
         crate::descriptor::texture_made(this as usize);
@@ -2587,7 +2650,7 @@ pub(crate) fn placed_known(address: u64, desc: &[u32; 14]) -> Option<This> {
     let mut key = *desc;
     key[1] = 0;
     key[13] = 0;
-    let map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+    let map = PLACED_TEXTURES.read().unwrap_or_else(|e| e.into_inner());
     map.get(&(address, key)).or_else(|| map.get(&(address, *desc))).map(|&r| r as This)
 }
 
@@ -3102,6 +3165,7 @@ pub(crate) fn evict_idle_whole(
                 // to let go: a look cost 3 ms after a minute and 14 ms after
                 // 30 (issue #12). The next use stamps it under this lock.
                 r.host.used.store(0, Relaxed);
+                bump_texture_epoch();
                 made.take()
             } else {
                 None
@@ -3375,6 +3439,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, most: u64) -> 
                 r.host.ready.store(false, std::sync::atomic::Ordering::Release);
                 r.host.used.store(0, Relaxed);
                 r.host.slot_evicted.store(crate::host::moment().max(1), Relaxed);
+                bump_texture_epoch();
                 made.take()
             } else {
                 None
@@ -3618,7 +3683,7 @@ impl Drop for HostTexture {
 /// (never released), for the memory line.
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn placed_textures() -> u64 {
-    PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner()).len() as u64
+    PLACED_TEXTURES.read().unwrap_or_else(|e| e.into_inner()).len() as u64
 }
 
 /// Moves the host texture to `wanted` (a host texture state); the host
@@ -4141,10 +4206,12 @@ fn hand_out_resource(
         crate::texback::replaced(resource.data() as usize);
         if !fills(&desc) {
             let address = resource.data() as u64;
-            let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+            let mut targets = TARGETS_AT.write().unwrap_or_else(|e| e.into_inner());
             // Title allocations stay last (preferred over synthetic placed copies,
             // which `writable_texture_at` moves to index 0).
-            targets.entry(address).or_default().push(at);
+            let owners = targets.entry(address).or_default();
+            owners.push(at);
+            bump_targets_epoch();
         }
         if !lazy() {
             let _ = hosted(at as This, true);
@@ -4167,8 +4234,13 @@ impl Drop for Resource {
             let address = std::ptr::from_ref::<Resource>(self) as usize;
             crate::texback::released(address);
             textures().remove(&address);
+            if self.host.ready.load(std::sync::atomic::Ordering::Acquire) {
+                bump_texture_epoch();
+            } else {
+                bump_texture_epoch_created();
+            }
             if !fills(&self.desc) {
-                let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+                let mut targets = TARGETS_AT.write().unwrap_or_else(|e| e.into_inner());
                 let at = self.data() as u64;
                 let me = std::ptr::from_ref::<Resource>(self) as usize;
                 if let Some(owners) = targets.get_mut(&at) {
@@ -4176,6 +4248,7 @@ impl Drop for Resource {
                     if owners.is_empty() {
                         targets.remove(&at);
                     }
+                    bump_texture_epoch();
                 }
             }
         }
@@ -4381,8 +4454,8 @@ pub(crate) extern "system" fn create_at_address(
 /// its host texture is let go when nothing names it any more
 /// ([`let_go_idle`]) and made again on the next use.
 #[cfg(windows)]
-static PLACED_TEXTURES: std::sync::Mutex<std::collections::BTreeMap<(u64, [u32; 14]), usize>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
+static PLACED_TEXTURES: std::sync::RwLock<std::collections::BTreeMap<(u64, [u32; 14]), usize>> =
+    std::sync::RwLock::new(std::collections::BTreeMap::new());
 
 /// The placed textures asked for with filler words set, as asked
 /// (address and description): for [`PLACED_TWINS`].
@@ -4466,7 +4539,7 @@ pub(crate) fn texture_at_made(address: u64, desc: &[u32; 14]) -> Option<This> {
     let mut key = *desc;
     key[1] = 0;
     key[13] = 0;
-    let map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+    let map = PLACED_TEXTURES.read().unwrap_or_else(|e| e.into_inner());
     let found = map.get(&(address, key)).or_else(|| map.get(&(address, *desc)))?;
     Some(*found as This)
 }
@@ -4498,7 +4571,14 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         key[13] = 0;
     }
     let desc = &key;
-    let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(not(feature = "diagnostics"))]
+    if crate::host::submit_fast() {
+        let map = PLACED_TEXTURES.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(&r) = map.get(&(address, *desc)) {
+            return Some(r as This);
+        }
+    }
+    let mut map = PLACED_TEXTURES.write().unwrap_or_else(|e| e.into_inner());
     // How many resources the filler alone would have added (a count for
     // the log: `placed_filler_twins`).
     #[cfg(feature = "diagnostics")]
@@ -4538,6 +4618,7 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         return None;
     }
     map.insert((address, *desc), out as usize);
+    bump_texture_epoch();
     crate::texture::placed_in_host_written(address, desc);
     placed_inside_target(address, out);
     resource(out)
@@ -4588,7 +4669,7 @@ pub(crate) fn writable_texture_at(
     };
     let w_fmt = target_format(wanted);
     let find = || -> Option<ResourceRef> {
-        let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+        let targets = TARGETS_AT.read().unwrap_or_else(|e| e.into_inner());
         let owners = targets.get(&address)?;
         // Search title allocations (back) before synthetic copies (front).
         for &cand in owners.iter().rev() {
@@ -4632,14 +4713,15 @@ pub(crate) fn writable_texture_at(
             r[8] = wanted;
         }
     }
-    let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = PLACED_TEXTURES.write().unwrap_or_else(|e| e.into_inner());
     if let Some(&existing) = map.get(&(address, r)) {
         // Restore the synthetic alias at index 0 if vacant or absent, without
         // displacing any active title allocation at the back.
-        let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+        let mut targets = TARGETS_AT.write().unwrap_or_else(|e| e.into_inner());
         let owners = targets.entry(address).or_default();
         if !owners.contains(&existing) {
             owners.insert(0, existing);
+            bump_targets_epoch();
         }
         drop(targets);
         return Some(ResourceRef::new(existing as This));
@@ -4662,13 +4744,14 @@ pub(crate) fn writable_texture_at(
     }
     // Keep synthetic placed UAVs at index 0 so title allocations stay last.
     {
-        let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+        let mut targets = TARGETS_AT.write().unwrap_or_else(|e| e.into_inner());
         let owners = targets.entry(address).or_default();
         let synthetic = out as usize;
         owners.retain(|&o| o != synthetic);
         owners.insert(0, synthetic);
     }
     map.insert((address, r), out as usize);
+    bump_texture_epoch();
     resource(out)
         .host
         .placed
@@ -4688,11 +4771,15 @@ pub(crate) fn remapped_placed_uavs(at: usize, len: usize) {
     }
     let lo = at as u64;
     let hi = (at.saturating_add(len)) as u64;
-    let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+    let mut targets = TARGETS_AT.write().unwrap_or_else(|e| e.into_inner());
     let keys: Vec<u64> = targets.range(lo..hi).map(|(&k, _)| k).collect();
     for k in keys {
         if let Some(owners) = targets.get_mut(&k) {
+            let before = owners.len();
             owners.retain(|&o| !resource(o as This).host.placed.load(std::sync::atomic::Ordering::Relaxed));
+            if owners.len() != before {
+                bump_texture_epoch();
+            }
             if owners.is_empty() {
                 targets.remove(&k);
             }
