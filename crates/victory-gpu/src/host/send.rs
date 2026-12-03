@@ -671,14 +671,105 @@ impl Own {
         dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)],
         looked: impl Fn(&Shadow) -> bool,
     ) {
+        let hashed = |i: usize| dirty[i].0.card_meta().is_some_and(|(before, _)| before.is_some());
+        // SAFETY: the caller's.
+        unsafe { self.sends().record(host, list, dirty, looked, hashed) }
+    }
+
+    /// [`Sends::finish_to_common`], with whether each copy has a "before"
+    /// read from it now.
+    ///
+    /// # Safety
+    /// An open command list right after [`Own::record`] and its rehash passes.
+    pub(super) unsafe fn finish_to_common(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)],
+        zeroed: &[*mut std::ffi::c_void],
+    ) {
+        let hashed = |i: usize| dirty[i].0.card_meta().is_some_and(|(before, _)| before.is_some());
+        // SAFETY: the caller's.
+        unsafe { self.sends().finish_to_common(list, dirty, zeroed, hashed) }
+    }
+
+    /// What recording the sends takes: the memory's buffer and where in it
+    /// each copy's sends lie.
+    pub(super) fn sends(&self) -> Sends<'_> {
+        Sends {
+            buffer: &self.memory.buffer,
+            copies: &self.copies,
+        }
+    }
+
+    /// The memory, to be kept until the submission has run.
+    pub(super) fn memory(self) -> Memory {
+        self.memory
+    }
+
+    /// The memory, to be kept until the submission has run, and what
+    /// recording its sends takes, for another thread
+    /// (`VICTORY_CARD_RECORD_SENDER=1`): the bytes are in the memory already
+    /// when this is called, the layout only says where.
+    pub(super) fn into_parts(self) -> (Memory, Layout) {
+        let layout = Layout {
+            buffer: self.memory.buffer.clone(),
+            copies: self.copies,
+        };
+        (self.memory, layout)
+    }
+}
+
+/// Where a submission's sends lie in its memory ([`Own::into_parts`]), owned:
+/// no mapping, nothing to write. The memory itself stays with the plan.
+pub(super) struct Layout {
+    buffer: ID3D12Resource,
+    copies: Vec<Copy>,
+}
+
+// SAFETY: a D3D12 object (free-threaded) and plain offsets.
+unsafe impl Send for Layout {}
+
+impl Layout {
+    pub(super) fn sends(&self) -> Sends<'_> {
+        Sends {
+            buffer: &self.buffer,
+            copies: &self.copies,
+        }
+    }
+}
+
+/// What recording a submission's sends takes, borrowed from an [`Own`] or a
+/// [`Layout`].
+#[derive(Clone, Copy)]
+pub(super) struct Sends<'a> {
+    buffer: &'a ID3D12Resource,
+    copies: &'a [Copy],
+}
+
+impl Sends<'_> {
+    /// Records the sends into `list`; the copies that `looked` says are in
+    /// `COPY_DEST`, the others in the common state. Those `hashed` says have
+    /// a "before" (by their index in `dirty`) are left readable by compute
+    /// shaders.
+    ///
+    /// # Safety
+    /// An open list of ours, whose compute state is set anew behind this.
+    pub(super) unsafe fn record(
+        self,
+        host: &Host,
+        list: &ID3D12GraphicsCommandList,
+        dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)],
+        looked: impl Fn(&Shadow) -> bool,
+        hashed: impl Fn(usize) -> bool,
+    ) {
         let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         let write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         let dest = D3D12_RESOURCE_STATE_COPY_DEST;
         let (mut first, mut last) = (Vec::new(), Vec::new());
-        for ((shadow, _), copy) in dirty.iter().zip(&self.copies) {
+        for (i, ((shadow, _), copy)) in dirty.iter().zip(self.copies).enumerate() {
             for &(a, from, n) in &copy.runs {
                 // SAFETY: the caller's; live buffers, ranges inside them.
-                unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, &self.memory.buffer, from, n as u64) };
+                unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, self.buffer, from, n as u64) };
             }
             let mut state = (looked(shadow) || !copy.runs.is_empty()).then_some(dest);
             if copy.pairs.1 > 0 {
@@ -687,7 +778,7 @@ impl Own {
                 }
                 state = Some(write);
             }
-            let hashed = shadow.card_meta().is_some_and(|(before, _)| before.is_some());
+            let hashed = hashed(i);
             if let Some(was) = state
                 && hashed
                 && (!copy.runs.is_empty() || copy.pairs.1 > 0)
@@ -705,8 +796,8 @@ impl Own {
             {
                 list.SetComputeRootSignature(&pass.root);
                 list.SetPipelineState(&pass.pso);
-                list.SetComputeRootShaderResourceView(1, self.memory.buffer.GetGPUVirtualAddress());
-                for ((shadow, _), copy) in dirty.iter().zip(&self.copies).filter(|(_, c)| c.pairs.1 > 0) {
+                list.SetComputeRootShaderResourceView(1, self.buffer.GetGPUVirtualAddress());
+                for ((shadow, _), copy) in dirty.iter().zip(self.copies).filter(|(_, c)| c.pairs.1 > 0) {
                     list.SetComputeRootUnorderedAccessView(2, shadow.buffer_gpu());
                     const MOST: u32 = 64 * D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
                     let (at, words) = copy.pairs;
@@ -726,18 +817,19 @@ impl Own {
         }
     }
 
-    /// Transitions every buffer touched by [`Own::record`] (or `zeroed`) back
-    /// to `D3D12_RESOURCE_STATE_COMMON` so `card_sync` can be submitted in the
-    /// same `ExecuteCommandLists` batch as the submission's lists
-    /// (`VICTORY_SYNC_JOIN=1`).
+    /// Transitions every buffer touched by [`Sends::record`] (or `zeroed`)
+    /// back to `D3D12_RESOURCE_STATE_COMMON` so `card_sync` can be submitted
+    /// in the same `ExecuteCommandLists` batch as the submission's lists
+    /// (`VICTORY_SYNC_JOIN=1`). `hashed` as for [`Sends::record`].
     ///
     /// # Safety
-    /// An open command list right after [`Own::record`] and its rehash passes.
+    /// An open command list right after [`Sends::record`] and its rehash passes.
     pub(super) unsafe fn finish_to_common(
-        &self,
+        self,
         list: &ID3D12GraphicsCommandList,
         dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)],
         zeroed: &[*mut std::ffi::c_void],
+        hashed: impl Fn(usize) -> bool,
     ) {
         let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         let write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
@@ -745,7 +837,7 @@ impl Own {
         let common = D3D12_RESOURCE_STATE_COMMON;
         let mut to_common = Vec::new();
         let mut seen: Vec<*mut std::ffi::c_void> = Vec::new();
-        for ((shadow, _), copy) in dirty.iter().zip(&self.copies) {
+        for (i, ((shadow, _), copy)) in dirty.iter().zip(self.copies).enumerate() {
             let raw = shadow.buffer.as_raw();
             if seen.contains(&raw) {
                 continue;
@@ -755,7 +847,7 @@ impl Own {
             if copy.pairs.1 > 0 {
                 state = Some(write);
             }
-            let hashed = shadow.card_meta().is_some_and(|(before, _)| before.is_some());
+            let hashed = hashed(i);
             if hashed && (!copy.runs.is_empty() || copy.pairs.1 > 0 || was_zeroed) {
                 state = Some(read);
             }
@@ -768,11 +860,6 @@ impl Own {
             // SAFETY: open list; every buffer is in its exact tracked end state `s`.
             unsafe { list.ResourceBarrier(&to_common) };
         }
-    }
-
-    /// The memory, to be kept until the submission has run.
-    pub(super) fn memory(self) -> Memory {
-        self.memory
     }
 }
 
