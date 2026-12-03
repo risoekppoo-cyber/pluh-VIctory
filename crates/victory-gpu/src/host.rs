@@ -6989,6 +6989,7 @@ impl Host {
         // `card_sync`, so under `submit_fast()` we can record `card_sync`,
         // `card_check`, and all per-list `prelude_jobs` simultaneously in ONE
         // parallel `wide_each` wave across completely disjoint D3D12 allocators/lists.
+        let reuse = upcheck::reuse_card_recording();
         let mut check_ranges: Vec<CardRange> = Vec::new();
         let mut at = work.taken;
         for (shadow, ranges) in &declared {
@@ -7010,6 +7011,8 @@ impl Host {
             };
             let twin = shadow.card_meta().is_some_and(|(before, _)| before.is_some());
             for &(from, to) in spans {
+                let single = [(from, to)];
+                let allocated;
                 let sub_spans = if shadow.has_owned() && crate::gpu_owned::any_in(from, to) {
                     let unowned = crate::gpu_owned::unowned_subranges(from, to);
                     let total_pieces = shadow.card_span(from, to).map_or(0, |s| u64::from(s.pieces));
@@ -7021,11 +7024,15 @@ impl Host {
                     if total_pieces > unowned_pieces {
                         crate::gpu_owned::note_skipped_compare(total_pieces - unowned_pieces);
                     }
-                    unowned
+                    allocated = unowned;
+                    &allocated[..]
+                } else if reuse {
+                    &single[..]
                 } else {
-                    vec![(from, to)]
+                    allocated = single.to_vec();
+                    &allocated[..]
                 };
-                for (sub_from, sub_to) in sub_spans {
+                for &(sub_from, sub_to) in sub_spans {
                     let Some(span) = shadow.card_span(sub_from, sub_to) else {
                         continue;
                     };
@@ -7210,33 +7217,17 @@ impl Host {
                                 list.SetPipelineState(&work.pso);
                                 list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
                             }
+                            let mut spans = upcheck::RehashSpans::default();
                             for (shadow, ranges) in dirty {
+                                let whole = whole.iter().any(|s| Arc::ptr_eq(s, shadow));
+                                if reuse && ranges.is_empty() && !whole {
+                                    continue;
+                                }
                                 let (Some((Some(before), _)), size) = (shadow.card_meta(), shadow.card_hash_size()) else {
                                     continue;
                                 };
                                 let joins = rehash_runs() || own.is_some();
-                                let runs: Vec<crate::shadow::CardSpan> = if whole.iter().any(|s| Arc::ptr_eq(s, shadow)) {
-                                    vec![shadow.card_run(0, usize::MAX)]
-                                } else if joins {
-                                    let mut runs: Vec<crate::shadow::CardSpan> = Vec::new();
-                                    for &(a, b) in ranges {
-                                        let run = shadow.card_run(a, b);
-                                        match runs.last_mut() {
-                                            Some(last) if run.first <= last.first + last.pieces => {
-                                                last.pieces = last.pieces.max(run.first + run.pieces - last.first);
-                                                last.to = last.to.max(run.to);
-                                            }
-                                            _ => runs.push(run),
-                                        }
-                                    }
-                                    runs
-                                } else {
-                                    let mut runs: Vec<crate::shadow::CardSpan> = Vec::new();
-                                    for run in ranges.iter().map(|&(a, b)| shadow.card_run(a, b)) {
-                                        runs.push(run);
-                                    }
-                                    runs
-                                };
+                                let runs = spans.build(reuse, whole, ranges, joins, true, |a, b| shadow.card_run(a, b));
                                 if runs.is_empty() {
                                     continue;
                                 }
@@ -7297,7 +7288,7 @@ impl Host {
                                     list.SetComputeRootUnorderedAccessView(2, before.gpu_address());
                                     CARD_PASSES[0].fetch_add(runs.len() as u64, Ordering::Relaxed);
                                     for run in runs {
-                                        card_pass(list, &run, size as u32, 0, 0);
+                                        card_pass(list, run, size as u32, 0, 0);
                                     }
                                 }
                             }
@@ -7343,12 +7334,19 @@ impl Host {
                             }]);
                             let mut ranges = check_ranges.iter().filter(|r| r.compared).peekable();
                             let mut batching = None;
+                            let mut bindings = upcheck::CheckBindings::default();
                             while let Some(r) = ranges.next() {
-                                let (Some((Some(before), _)), size) = (r.shadow.card_meta(), r.shadow.card_hash_size()) else {
+                                let copy = Arc::as_ptr(&r.shadow) as usize;
+                                let Some((card, before, size)) = bindings.meta(reuse, copy, || {
+                                    let (Some((Some(before), _)), size) = (r.shadow.card_meta(), r.shadow.card_hash_size()) else {
+                                        return None;
+                                    };
+                                    Some((r.shadow.buffer_gpu(), before.gpu_address(), size as u32))
+                                }) else {
                                     continue;
                                 };
                                 let mode = if flown && !r.picked { 2 } else { 1 };
-                                let batch = work.batch_compare.as_ref().map(|_| compare_batch::take(r, &mut ranges, size as u32, mode));
+                                let batch = work.batch_compare.as_ref().map(|_| compare_batch::take(r, &mut ranges, size, mode));
                                 let use_batch = batch.as_ref().is_some_and(|batch| batch.words[3] >= 1);
                                 if batching != Some(use_batch) {
                                     let (root, pso) = if use_batch {
@@ -7361,15 +7359,21 @@ impl Host {
                                     list.SetPipelineState(pso);
                                     list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
                                     batching = Some(use_batch);
+                                    bindings.new_root();
                                 }
-                                list.SetComputeRootShaderResourceView(1, r.shadow.buffer_gpu());
-                                list.SetComputeRootUnorderedAccessView(2, before.gpu_address());
+                                let (bind_card, bind_before) = bindings.bind(reuse, card, before);
+                                if bind_card {
+                                    list.SetComputeRootShaderResourceView(1, card);
+                                }
+                                if bind_before {
+                                    list.SetComputeRootUnorderedAccessView(2, before);
+                                }
                                 if let Some(batch) = batch.filter(|_| use_batch) {
                                     let dwords = 4 + 4 * batch.words[3];
                                     list.SetComputeRoot32BitConstants(0, dwords, batch.words.as_ptr().cast(), 0);
                                     list.Dispatch(batch.groups, 1, 1);
                                 } else {
-                                    card_pass(list, &r.span, size as u32, r.at, mode);
+                                    card_pass(list, &r.span, size, r.at, mode);
                                 }
                                 CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
                             }
@@ -7559,36 +7563,17 @@ impl Host {
                         list.SetPipelineState(&work.pso);
                         list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
                     }
+                    let mut spans = upcheck::RehashSpans::default();
                     for (shadow, ranges) in &dirty {
+                        let whole = whole.iter().any(|s| Arc::ptr_eq(s, shadow));
+                        if reuse && ranges.is_empty() && !whole {
+                            continue;
+                        }
                         let (Some((Some(before), _)), size) = (shadow.card_meta(), shadow.card_hash_size()) else {
                             continue;
                         };
                         let joins = rehash_runs() || own.is_some();
-                        let runs: Vec<crate::shadow::CardSpan> = if whole.iter().any(|s| Arc::ptr_eq(s, shadow)) {
-                            vec![shadow.card_run(0, usize::MAX)]
-                        } else if submit_fast() && joins {
-                            let mut runs: Vec<crate::shadow::CardSpan> = Vec::new();
-                            for &(a, b) in ranges {
-                                let run = shadow.card_run(a, b);
-                                match runs.last_mut() {
-                                    Some(last) if run.first <= last.first + last.pieces => {
-                                        last.pieces = last.pieces.max(run.first + run.pieces - last.first);
-                                        last.to = last.to.max(run.to);
-                                    }
-                                    _ => runs.push(run),
-                                }
-                            }
-                            runs
-                        } else {
-                            let mut runs: Vec<crate::shadow::CardSpan> = Vec::new();
-                            for run in ranges.iter().map(|&(a, b)| shadow.card_run(a, b)) {
-                                match runs.last_mut() {
-                                    Some(last) if joins && (last.first, last.pieces) == (run.first, run.pieces) => last.to = last.to.max(run.to),
-                                    _ => runs.push(run),
-                                }
-                            }
-                            if joins { crate::shadow::joined_piece_runs(runs) } else { runs }
-                        };
+                        let runs = spans.build(reuse, whole, ranges, joins, submit_fast(), |a, b| shadow.card_run(a, b));
                         if runs.is_empty() {
                             continue;
                         }
@@ -7656,7 +7641,7 @@ impl Host {
                             list.SetComputeRootUnorderedAccessView(2, before.gpu_address());
                             CARD_PASSES[0].fetch_add(runs.len() as u64, Ordering::Relaxed);
                             for run in runs {
-                                card_pass(list, &run, size as u32, 0, 0);
+                                card_pass(list, run, size as u32, 0, 0);
                             }
                         }
                     }
@@ -7736,13 +7721,20 @@ impl Host {
                     }]);
                     let mut ranges = plan.ranges.iter().filter(|r| r.compared).peekable();
                     let mut batching = None;
+                    let mut bindings = upcheck::CheckBindings::default();
                     let always_batch = submit_fast();
                     while let Some(r) = ranges.next() {
-                        let (Some((Some(before), _)), size) = (r.shadow.card_meta(), r.shadow.card_hash_size()) else {
+                        let copy = Arc::as_ptr(&r.shadow) as usize;
+                        let Some((card, before, size)) = bindings.meta(reuse, copy, || {
+                            let (Some((Some(before), _)), size) = (r.shadow.card_meta(), r.shadow.card_hash_size()) else {
+                                return None;
+                            };
+                            Some((r.shadow.buffer.GetGPUVirtualAddress(), before.gpu_address(), size as u32))
+                        }) else {
                             continue;
                         };
                         let mode = if flown && !r.picked { 2 } else { 1 };
-                        let batch = work.batch_compare.as_ref().map(|_| compare_batch::take(r, &mut ranges, size as u32, mode));
+                        let batch = work.batch_compare.as_ref().map(|_| compare_batch::take(r, &mut ranges, size, mode));
                         let use_batch = batch.as_ref().is_some_and(|batch| {
                             if always_batch { batch.words[3] >= 1 } else { batch.words[3] > 1 }
                         });
@@ -7752,15 +7744,21 @@ impl Host {
                             list.SetPipelineState(pso);
                             list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
                             batching = Some(use_batch);
+                            bindings.new_root();
                         }
-                        list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
-                        list.SetComputeRootUnorderedAccessView(2, before.gpu_address());
+                        let (bind_card, bind_before) = bindings.bind(reuse, card, before);
+                        if bind_card {
+                            list.SetComputeRootShaderResourceView(1, card);
+                        }
+                        if bind_before {
+                            list.SetComputeRootUnorderedAccessView(2, before);
+                        }
                         if let Some(batch) = batch.filter(|_| use_batch) {
                             let dwords = if always_batch { 4 + 4 * batch.words[3] } else { compare_batch::WORDS as u32 };
                             list.SetComputeRoot32BitConstants(0, dwords, batch.words.as_ptr().cast(), 0);
                             list.Dispatch(batch.groups, 1, 1);
                         } else {
-                            card_pass(list, &r.span, size as u32, r.at, mode);
+                            card_pass(list, &r.span, size, r.at, mode);
                         }
                         CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
                     }

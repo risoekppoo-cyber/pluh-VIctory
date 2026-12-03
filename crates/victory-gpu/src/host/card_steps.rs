@@ -2,6 +2,7 @@
 //! still write, done on the card in the flights' order instead of on the
 //! CPU after a wait for them (`VICTORY_CARD_STEPS`, see [`stage`]).
 
+use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
 use super::*;
@@ -653,6 +654,25 @@ fn fill_to(runs: &[&HostList], step: (usize, usize)) -> Option<FillTo> {
     }
 }
 
+/// The chosen steps are in submission order, so each run's fill targets can
+/// be read under one deferred lock, including when a list is submitted twice.
+fn chosen_fill_targets<T>(
+    chosen: &[(usize, u32)],
+    run_idx: &[usize],
+    does: &[Does],
+    mut targets: impl FnMut(usize, &[(usize, u32)], &mut Vec<Option<T>>),
+) -> Vec<Option<T>> {
+    let mut out = Vec::with_capacity(chosen.len());
+    for group in chosen.chunk_by(|a, b| run_idx[a.0] == run_idx[b.0]) {
+        if group.iter().any(|&(i, _)| matches!(does[i], Does::Fill { .. })) {
+            targets(run_idx[group[0].0], group, &mut out);
+        } else {
+            out.resize_with(out.len() + group.len(), || None);
+        }
+    }
+    out
+}
+
 /// A step done on the card.
 struct Op {
     from: (Arc<Shadow>, usize),
@@ -660,6 +680,8 @@ struct Op {
     /// Its place in the buffer between.
     at: u64,
     level: u32,
+    /// First operation to read this scratch range at this level.
+    read_once: bool,
     to: To,
 }
 
@@ -908,16 +930,24 @@ impl Host {
             }));
             all
         };
+        let reuse = super::upcheck::reuse_card_recording();
+        let mut fill_targets = reuse.then(|| chosen_fill_targets(&chosen, &run_idx, &does, |run, group, out| {
+            let deferred = runs[run].deferred();
+            out.extend(group.iter().map(|&(i, _)| match deferred.copies.get(steps[i].1) {
+                Some(Step::Fill(_, _, _, to, _)) => to.clone(),
+                _ => None,
+            }));
+        }));
         let mut ops: Vec<Op> = Vec::with_capacity(chosen.len());
         // The places read (host copy, address, bytes, level): where in the
         // buffer between their bytes are.
-        let mut places: HashMap<(usize, usize, usize, u32), u64> = HashMap::default();
+        let mut places: HashMap<(usize, usize, usize, u32), (u64, bool)> = HashMap::default();
         // Some 2,800 fills a frame, of a few hundred places: what holds each
         // is looked for once, as long as no copy is added to the writers.
         let mut held: HashMap<(usize, usize), Arc<Shadow>> = HashMap::default();
         let mut room = HashMap::default();
         let mut end = 0u64;
-        for &(i, level) in &chosen {
+        for (choice, &(i, level)) in chosen.iter().enumerate() {
             let Some(((src, _), (dst, _))) = reads_writes(&does[i]) else {
                 continue;
             };
@@ -936,9 +966,9 @@ impl Host {
                 }
             };
             let place = (Arc::as_ptr(&from) as usize, src, len, level);
-            let at = match places.get(&place) {
-                Some(&at) => at,
-                None => {
+            let (at, read) = match places.entry(place) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
                     if end + len as u64 > BETWEEN {
                         return Err("too much at once");
                     }
@@ -947,8 +977,7 @@ impl Host {
                     }
                     let at = end;
                     end = (end + len as u64).next_multiple_of(256);
-                    places.insert(place, at);
-                    at
+                    entry.insert((at, false))
                 }
             };
             let to = match does[i] {
@@ -972,7 +1001,9 @@ impl Host {
                     To::Copy(to, dst)
                 }
                 _ => {
-                    let ft = if submit_fast() {
+                    let ft = if let Some(targets) = fill_targets.as_mut() {
+                        targets[choice].take()
+                    } else if submit_fast() {
                         match runs[run_idx[i]].deferred().copies.get(steps[i].1) {
                             Some(Step::Fill(_, _, _, to, _)) => to.clone(),
                             _ => None,
@@ -990,8 +1021,9 @@ impl Host {
             ops.push(Op {
                 from: (from, src),
                 len,
-                at,
+                at: *at,
                 level,
+                read_once: reuse && !std::mem::replace(read, true),
                 to,
             });
         }
@@ -1036,10 +1068,14 @@ impl Host {
             let mut writes = Vec::new();
             for op in ops.iter().filter(|op| op.level == level) {
                 let len = op.len as u64;
-                let read = (&op.from.0.buffer, op.from.0.offset(op.from.1 as u64), op.at, len);
                 // (Each place once.)
-                if places.remove(&(Arc::as_ptr(&op.from.0) as usize, op.from.1, op.len, level)).is_some() {
-                    reads.push(read);
+                let read_once = if reuse {
+                    op.read_once
+                } else {
+                    places.remove(&(Arc::as_ptr(&op.from.0) as usize, op.from.1, op.len, level)).is_some()
+                };
+                if read_once {
+                    reads.push((&op.from.0.buffer, op.from.0.offset(op.from.1 as u64), op.at, len));
                 }
                 match &op.to {
                     To::Copy(to, dst) => writes.push((&to.buffer, to.offset(*dst as u64), op.at, len)),
@@ -1240,6 +1276,27 @@ mod tests {
         assert!(independent_fills(&[placed, Does::Read { from: 8, to: 16, asked: true }], true).is_none());
         assert!(independent_fills(&[placed, Does::Run], true).is_none());
         assert!(independent_fills(&vec![fill(0, 16, true); MOST + 1], true).is_none());
+    }
+
+    #[test]
+    fn submit_card_watch_reads_fill_targets_once_per_run_in_step_order() {
+        let does = [
+            copy(800, 100, 64, true),
+            fill(100, 64, true),
+            fill(100, 64, true),
+            fill(100, 64, true),
+            copy(900, 100, 64, true),
+            fill(100, 64, true),
+        ];
+        let runs = [0, 1, 1, 2, 2, 2];
+        let chosen = [(0, 0), (1, 0), (2, 0), (3, 1), (4, 1), (5, 0)];
+        let mut looked = Vec::new();
+        let targets = chosen_fill_targets(&chosen, &runs, &does, |run, group, out| {
+            looked.push(run);
+            out.extend(group.iter().map(|&(i, _)| matches!(does[i], Does::Fill { .. }).then_some(i)));
+        });
+        assert_eq!(looked, [1, 2]);
+        assert_eq!(targets, [None, Some(1), Some(2), Some(3), None, Some(5)]);
     }
 
     /// Only what is asked for is taken, all of it, and a step that stands

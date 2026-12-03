@@ -26,11 +26,100 @@ use std::collections::{BTreeMap, HashMap};
 use windows::Win32::Foundation::CloseHandle;
 
 use super::*;
-use crate::shadow::Shadow;
+use crate::shadow::{CardSpan, Shadow};
 
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_UPCOPY_CHECK").is_some_and(|v| v == "1"))
+}
+
+/// Reuse only command-recording state owned by the current card list.
+pub(super) fn reuse_card_recording() -> bool {
+    crate::asked_for!("VICTORY_SUBMIT_CARD_RECORD")
+}
+
+
+/// The original serial and parallel hash-span builders, sharing scratch
+/// space between buffers when enabled. Dispatch order and spans are the same.
+#[derive(Default)]
+pub(super) struct RehashSpans(Vec<CardSpan>);
+
+impl RehashSpans {
+    pub(super) fn build(
+        &mut self,
+        reuse: bool,
+        whole: bool,
+        ranges: &[(usize, usize)],
+        join: bool,
+        fast: bool,
+        card_run: impl Fn(usize, usize) -> CardSpan,
+    ) -> &[CardSpan] {
+        if reuse {
+            self.0.clear();
+        } else {
+            self.0 = Vec::new();
+        }
+        if whole {
+            self.0.push(card_run(0, usize::MAX));
+            return &self.0;
+        }
+        for &(a, b) in ranges {
+            let run = card_run(a, b);
+            match self.0.last_mut() {
+                Some(last) if join && fast && run.first <= last.first + last.pieces => {
+                    last.pieces = last.pieces.max(run.first + run.pieces - last.first);
+                    last.to = last.to.max(run.to);
+                }
+                Some(last) if join && !fast && (last.first, last.pieces) == (run.first, run.pieces) => {
+                    last.to = last.to.max(run.to);
+                }
+                _ => self.0.push(run),
+            }
+        }
+        if join && !fast {
+            self.0 = crate::shadow::joined_piece_runs(std::mem::take(&mut self.0));
+        }
+        &self.0
+    }
+}
+
+/// Compare metadata and root bindings for one command list. The ranges
+/// retain their shadows, and a shadow's before hash stays alive with it.
+#[derive(Default)]
+pub(super) struct CheckBindings {
+    last: Option<(usize, (u64, u64, u32))>,
+    bound: Option<(u64, u64)>,
+}
+
+impl CheckBindings {
+    pub(super) fn meta(
+        &mut self,
+        reuse: bool,
+        copy: usize,
+        lookup: impl FnOnce() -> Option<(u64, u64, u32)>,
+    ) -> Option<(u64, u64, u32)> {
+        if reuse && let Some((prior, info)) = self.last && prior == copy {
+            return Some(info);
+        }
+        let info = lookup();
+        if reuse {
+            self.last = info.map(|info| (copy, info));
+        }
+        info
+    }
+
+    /// A root signature change invalidates its arguments.
+    pub(super) fn new_root(&mut self) {
+        self.bound = None;
+    }
+
+    pub(super) fn bind(&mut self, reuse: bool, card: u64, before: u64) -> (bool, bool) {
+        if !reuse {
+            return (true, true);
+        }
+        let old = self.bound.replace((card, before));
+        (old.is_none_or(|(a, _)| a != card), old.is_none_or(|(_, b)| b != before))
+    }
 }
 
 /// One dispatch looks at up to a piece: `words` words of the card's buffer
@@ -668,6 +757,74 @@ fn look(host: &Host) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn submit_card_watch_sync_reuses_spans_with_identical_hash_coverage() {
+        let span = |a: usize, b: usize| {
+            let to = b.min(640) as u32;
+            let first = a as u32 / 64;
+            CardSpan { from: a as u32, to, first, pieces: to.div_ceil(64) - first, skew: 8 }
+        };
+        let ranges = [(12, 14), (15, 30), (60, 72), (256, 266)];
+        let joined = [span(12, 72), span(256, 266)];
+        let unjoined = ranges.map(|(a, b)| span(a, b));
+        let mut builder = RehashSpans::default();
+        for reuse in [false, true] {
+            for fast in [false, true] {
+                assert_eq!(builder.build(reuse, false, &ranges, true, fast, span), joined);
+                assert_eq!(builder.build(reuse, false, &ranges, false, fast, span), unjoined);
+                assert!(builder.build(reuse, false, &[], true, fast, span).is_empty());
+                assert_eq!(builder.build(reuse, true, &[], true, fast, span), [span(0, usize::MAX)]);
+            }
+        }
+    }
+
+    #[test]
+    fn submit_card_watch_check_rebinds_after_root_changes_and_new_copies() {
+        let simulate = |reuse| {
+            let mut binds = CheckBindings::default();
+            let mut applied = (None, None);
+            let mut dispatches = Vec::new();
+            let mut reads = 0;
+            let mut sets = 0;
+            let steps = [
+                (1, false, Some((10, 20, 64)), 0, 1),
+                (1, false, Some((10, 20, 64)), 2, 2),
+                (1, true, Some((10, 20, 64)), 4, 2),
+                (2, true, None, 6, 1),
+                (2, true, Some((10, 21, 128)), 8, 1),
+                (3, true, Some((11, 21, 128)), 10, 2),
+                (1, true, Some((10, 20, 64)), 12, 1),
+            ];
+            let mut root = None;
+            for (copy, batch, info, offset, mode) in steps {
+                let Some((card, before, size)) = binds.meta(reuse, copy, || { reads += 1; info }) else {
+                    continue;
+                };
+                if root != Some(batch) {
+                    root = Some(batch);
+                    applied = (None, None);
+                    binds.new_root();
+                }
+                let (bind_card, bind_before) = binds.bind(reuse, card, before);
+                if bind_card {
+                    applied.0 = Some(card);
+                    sets += 1;
+                }
+                if bind_before {
+                    applied.1 = Some(before);
+                    sets += 1;
+                }
+                dispatches.push((applied, batch, size, offset, mode));
+            }
+            (dispatches, reads, sets)
+        };
+        let (before, pre_reads, pre_sets) = simulate(false);
+        let (after, post_reads, post_sets) = simulate(true);
+        assert_eq!(before, after);
+        assert_eq!((pre_reads, post_reads), (7, 5));
+        assert_eq!((pre_sets, post_sets), (12, 8));
+    }
 
     #[test]
     fn notes_are_cut_to_whole_words() {

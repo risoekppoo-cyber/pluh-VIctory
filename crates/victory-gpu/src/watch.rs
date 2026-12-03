@@ -960,9 +960,38 @@ pub(crate) fn ask_split_line(frames: f64) {
         ms(4), cnt(4), ms(5), cnt(5), ms(6), cnt(6), ms(7), cnt(7),
         gs(0), gs(1), gs(2), gs(3), gs(4), gs(5),
     );
+    if merge_submit_asks() {
+        let v = |i: usize| ASK_MERGE[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames;
+        tracing::info!(
+            "submit watch merge per frame: {:.1} attempts, {:.1} successes, {:.1} extra KiB walked on success",
+            v(0), v(1), v(2) * (PAGE / 1024) as f64,
+        );
+    }
+    if guard_recheck() {
+        tracing::info!("submit guard recheck per frame: {:.1} already protected blocks", gs(6));
+    }
 }
 
-static GUARD_SPLIT: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+static ASK_MERGE: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+fn merge_submit_asks() -> bool {
+    crate::asked_for!("VICTORY_SUBMIT_WATCH_MERGE")
+}
+
+fn guard_recheck() -> bool {
+    #[cfg(test)]
+    if let Some(recheck) = SUBMIT_GUARD_RECHECK_IN_TEST.get() {
+        return recheck;
+    }
+    crate::asked_for!("VICTORY_SUBMIT_GUARD_RECHECK")
+}
+
+#[cfg(test)]
+thread_local! {
+    static SUBMIT_GUARD_RECHECK_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+static GUARD_SPLIT: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
 
 fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
     let mut pages = Vec::new();
@@ -1458,7 +1487,12 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     }
     let _all = Asking::hold_all();
     let (mut asked, mut written) = (Vec::with_capacity(runs.len()), Vec::new());
-    if fast && !spread() {
+    if merge_submit_asks() {
+        // Try at most one bounded bridge per pair of the baseline runs.
+        // Keep all GetWriteWatch calls on this thread.
+        let bridge = gap_limit.saturating_mul(2).min((1 << 20) / PAGE);
+        ask_merged_runs(&pieces, runs.into_iter(), bridge, &mut asked, &mut written, kernel_written_into);
+    } else if fast && !spread() {
         fn ask_wide() -> bool {
             static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             *ON.get_or_init(|| std::env::var_os("VICTORY_ASK_WIDE").is_some_and(|v| v == "1"))
@@ -1568,8 +1602,13 @@ pub(crate) fn ask_once_more(ranges: &[(usize, usize)]) {
     });
     let _all = Asking::hold_all();
     let (mut asked, mut written) = (Vec::with_capacity(pieces.len()), Vec::new());
-    for &(a, b) in &pieces {
-        ask_run_all_into(&[(a, b)], &mut asked, &mut written);
+    if merge_submit_asks() {
+        let runs = (0..pieces.len()).map(|i| i..i + 1);
+        ask_merged_runs(&pieces, runs, (512 << 10) / PAGE, &mut asked, &mut written, kernel_written_into);
+    } else {
+        for &(a, b) in &pieces {
+            ask_run_all_into(&[(a, b)], &mut asked, &mut written);
+        }
     }
     if asked.is_empty() && written.is_empty() {
         return;
@@ -1621,31 +1660,72 @@ fn ask_run_all(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, writt
     ask_run_all(b, asked, written);
 }
 
-/// Zero-allocation [`ask_run_all`] (`VICTORY_SUBMIT_FAST=1`).
-fn ask_run_all_into(
+/// Try a pair serially. A successful wider reset journals every returned page,
+/// including pages in the gap. Only the original envelopes stand as ahead
+/// answers, so subsequent reads in the added gap still ask for fresh writes.
+fn ask_merged_runs(
+    pieces: &[(usize, usize)],
+    runs: impl Iterator<Item = std::ops::Range<usize>>,
+    max_gap: usize,
+    asked: &mut Vec<(usize, usize)>,
+    written: &mut Vec<(usize, u16)>,
+    mut query: impl FnMut(usize, usize, &mut Vec<(usize, u16)>) -> bool,
+) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let split = crate::host::submit_split_on();
+    let mut runs = runs.peekable();
+    let mut try_bridge = true;
+    while let Some(left) = runs.next() {
+        let a = (pieces[left.start].0, pieces[left.end - 1].1);
+        if try_bridge && let Some(right) = runs.peek() {
+            let b = (pieces[right.start].0, pieces[right.end - 1].1);
+            let gap = b.0.saturating_sub(a.1);
+            if gap <= max_gap && b.1 - a.0 <= AHEAD_MAX && !VIEWS.any(a.1, b.0) {
+                let right = runs.next().unwrap();
+                if split {
+                    ASK_MERGE[0].fetch_add(1, Relaxed);
+                }
+                if query(a.0, b.1, written) {
+                    asked.extend([a, b]);
+                    if split {
+                        ASK_MERGE[1].fetch_add(1, Relaxed);
+                        ASK_MERGE[2].fetch_add(gap as u64, Relaxed);
+                    }
+                } else {
+                    // Bound the cost of guessing across reservation boundaries.
+                    try_bridge = false;
+                    ask_run_with(&pieces[left], asked, written, &mut query);
+                    ask_run_with(&pieces[right], asked, written, &mut query);
+                }
+                continue;
+            }
+        }
+        ask_run_with(&pieces[left], asked, written, &mut query);
+    }
+}
+
+/// Zero-allocation variant of the recursive asking.
+fn ask_run_all_into(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: &mut Vec<(usize, u16)>) {
+    ask_run_with(pieces, asked, written, &mut kernel_written_into);
+}
+
+fn ask_run_with(
     pieces: &[(usize, usize)],
     asked: &mut Vec<(usize, usize)>,
     written: &mut Vec<(usize, u16)>,
+    query: &mut impl FnMut(usize, usize, &mut Vec<(usize, u16)>) -> bool,
 ) {
-    if pieces.is_empty() {
+    let Some(&(first, _)) = pieces.first() else {
         return;
-    }
-    if pieces.len() == 1 {
-        let (first, last) = pieces[0];
-        if kernel_written_into(first, last, written) {
-            asked.push((first, last));
-        }
-        return;
-    }
-    let first = pieces[0].0;
-    let last = pieces.iter().map(|p| p.1).max().unwrap_or(first);
-    if kernel_written_into(first, last, written) {
+    };
+    let last = pieces.iter().map(|p| p.1).max().unwrap();
+    if query(first, last, written) {
         asked.push((first, last));
-        return;
+    } else if pieces.len() > 1 {
+        let (a, b) = pieces.split_at(pieces.len() / 2);
+        ask_run_with(a, asked, written, query);
+        ask_run_with(b, asked, written, query);
     }
-    let (a, b) = pieces.split_at(pieces.len() / 2);
-    ask_run_all_into(a, asked, written);
-    ask_run_all_into(b, asked, written);
 }
 
 /// [`ask_once`] after its [`ask_ahead`]: what that left to `writes`, and the
@@ -3630,6 +3710,20 @@ thread_local! {
     static HOT_IN_TEST: std::cell::Cell<std::time::Duration> = const { std::cell::Cell::new(std::time::Duration::ZERO) };
 }
 
+#[cfg(not(test))]
+fn hot_config() -> &'static (std::time::Duration, Option<u32>) {
+    static HOT: std::sync::OnceLock<(std::time::Duration, Option<u32>)> = std::sync::OnceLock::new();
+    HOT.get_or_init(|| {
+        let ms = std::env::var("VICTORY_GUARD_HOT").ok().and_then(|v| v.trim().parse::<f64>().ok()).filter(|ms| *ms > 0.0);
+        #[cfg(feature = "diagnostics")]
+        let bit = crate::ab::bit("VICTORY_GUARD_HOT");
+        #[cfg(not(feature = "diagnostics"))]
+        let bit = None;
+        let ms = ms.or(bit.map(|_| 50.0)).unwrap_or(0.0);
+        (std::time::Duration::from_secs_f64(ms.min(1e6) / 1000.0), bit)
+    })
+}
+
 /// How long a block the title writes again and again is left open
 /// (`VICTORY_GUARD_HOT=<milliseconds>`; off unless given, 50 when only
 /// `VICTORY_AB` names it, which turns it on and off): a block that a write
@@ -3642,16 +3736,7 @@ fn hot() -> Option<std::time::Duration> {
     }
     #[cfg(not(test))]
     {
-        static HOT: std::sync::OnceLock<(std::time::Duration, Option<u32>)> = std::sync::OnceLock::new();
-        let &(keep, _bit) = HOT.get_or_init(|| {
-            let ms = std::env::var("VICTORY_GUARD_HOT").ok().and_then(|v| v.trim().parse::<f64>().ok()).filter(|ms| *ms > 0.0);
-            #[cfg(feature = "diagnostics")]
-            let bit = crate::ab::bit("VICTORY_GUARD_HOT");
-            #[cfg(not(feature = "diagnostics"))]
-            let bit = None;
-            let ms = ms.or(bit.map(|_| 50.0)).unwrap_or(0.0);
-            (std::time::Duration::from_secs_f64(ms.min(1e6) / 1000.0), bit)
-        });
+        let &(keep, _bit) = hot_config();
         #[cfg(feature = "diagnostics")]
         if _bit.is_some_and(|bit| !crate::ab::on(bit)) {
             return None;
@@ -4202,7 +4287,9 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
             GUARD_SPLIT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         let g = guards_timed_shared();
-        let all_clean = if sub_fast {
+        let all_clean = if guard_recheck() {
+            clean_or_held(&g, first, last)
+        } else if sub_fast {
             g.clean.all(first, last)
         } else {
             g.clean.range(first..last).count() == last - first
@@ -4354,6 +4441,22 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     Some(written)
 }
 
+/// Held holes have already been reported as zero and do not need a Windows
+/// query. Ordinary holes still need the regular check in guard.
+fn clean_or_held(g: &Guards, first: usize, last: usize) -> bool {
+    let mut holes = false;
+    for word in first / 64..last.div_ceil(64) {
+        let missing = in_word(word * 64, first, last) & !g.clean.word(word);
+        if missing != 0 {
+            if g.absent.word(word) & g.held.word(word) & missing != missing {
+                return false;
+            }
+            holes = true;
+        }
+    }
+    !holes || VIEWS.all(first, last)
+}
+
 /// The rest of [`guard`] with renderer port #6: the lock shared, and a
 /// block's claim held while its state changes. What a fault opens meanwhile
 /// is opened before or after the block's state is looked at and changed,
@@ -4403,6 +4506,13 @@ fn guard_shared_held(g: std::sync::RwLockReadGuard<'static, Guards>, first: usiz
     if g_split {
         GUARD_SPLIT[3].fetch_add(written.len() as u64, std::sync::atomic::Ordering::Relaxed);
     }
+    // If neither rest nor hot has ever been configured, every entry in
+    // opened would answer false. An A/B-disabled hot setting can still
+    // have live entries, so check the configured duration.
+    #[cfg(not(test))]
+    let check_rest = !guard_recheck() || !rest.is_zero() || !hot_config().0.is_zero();
+    #[cfg(test)]
+    let check_rest = true;
     let mut run: Option<(usize, usize)> = None;
     for &block in &written {
         if let Some((from, to)) = run
@@ -4447,7 +4557,7 @@ fn guard_shared_held(g: std::sync::RwLockReadGuard<'static, Guards>, first: usiz
             }
         } else if !g.foreign.contains(&block)
             && !g.left_alone(block)
-            && !g.rests(block, rest)
+            && (!check_rest || !g.rests(block, rest))
             && !crate::gpu_owned::is_owned_block(block)
         {
             run = Some((run.map_or(block, |r| r.0), block + 1));
@@ -4474,13 +4584,30 @@ fn guard_shared_held(g: std::sync::RwLockReadGuard<'static, Guards>, first: usiz
 /// claims can be had now, each run, its other views' blocks only where their
 /// claims can be had too.
 fn protect_claimed(g: &Guards, from: usize, to: usize) {
+    let recheck = guard_recheck();
     let mut claims = Claims::none();
     let mut start = None;
     for block in from..to {
-        if claims.try_one(block) {
+        let claimed = claims.try_one(block);
+        // Another refresh can protect this block after our scan and before
+        // we claim it. Keep it in the reported written set, but do not
+        // protect it again. Its aliases may still need covering.
+        let protected = claimed && recheck && g.protected.contains(block);
+        let unsettled = claimed && recheck && unsettled(block, block + 1);
+        if claimed && !protected && !unsettled {
             start.get_or_insert(block);
-        } else if let Some(s) = start.take() {
+            continue;
+        }
+        if let Some(s) = start.take() {
             protect_run(g, s, block, &mut claims);
+        }
+        if protected {
+            if crate::host::submit_split_on() {
+                GUARD_SPLIT[6].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            if !unsettled && !g.clean.contains(block) && cover(g, block, block + 1, Some(&mut claims)) {
+                g.clean.insert(block);
+            }
         }
     }
     if let Some(s) = start {
@@ -6155,6 +6282,165 @@ mod tests {
         MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
     };
     const MEM_WRITE_WATCH: u32 = 0x20_0000;
+
+    #[test]
+    fn submit_card_watch_merges_without_claiming_gap_coverage() {
+        let pieces = [(100, 102), (104, 106), (108, 109), (200, 201)];
+        let mut calls = Vec::new();
+        let mut asked = Vec::new();
+        let mut written = Vec::new();
+        ask_merged_runs(&pieces, (0..4).map(|i| i..i + 1), 2, &mut asked, &mut written, |from, to, out| {
+            calls.push((from, to));
+            if from <= 103 && 103 < to {
+                out.push((103, 0x40));
+            }
+            true
+        });
+        assert_eq!(calls, [(100, 106), (108, 109), (200, 201)]);
+        assert_eq!(asked, pieces);
+        assert_eq!(written, [(103, 0x40)]);
+        assert!(!crate::ahead_ranges::covers(&asked, 103, 104));
+    }
+
+    #[test]
+    fn submit_card_watch_splits_a_failed_bridge_and_stops_probing() {
+        let pieces = [(200, 202), (203, 204), (206, 207), (208, 209), (211, 212)];
+        let mut calls = Vec::new();
+        let mut asked = Vec::new();
+        let mut written = Vec::new();
+        ask_merged_runs(&pieces, [0..2, 2..3, 3..4, 4..5].into_iter(), 4, &mut asked, &mut written, |from, to, out| {
+            calls.push((from, to));
+            if from < 206 && to > 204 {
+                return false;
+            }
+            out.push((from, 1));
+            true
+        });
+        assert_eq!(calls, [(200, 207), (200, 204), (206, 207), pieces[3], pieces[4]]);
+        assert_eq!(asked, [(200, 204), (206, 207), pieces[3], pieces[4]]);
+        assert_eq!(written, [(200, 1), (206, 1), (208, 1), (211, 1)]);
+    }
+
+    #[test]
+    fn submit_card_watch_extends_a_run_only_below_the_span_cap() {
+        let pieces = [(300, 301), (301, 300 + AHEAD_MAX + 1)];
+        let mut asked = Vec::new();
+        ask_merged_runs(&pieces, [0..1, 1..2].into_iter(), 1, &mut asked, &mut Vec::new(), |a, b, _| {
+            assert!(b - a <= AHEAD_MAX);
+            true
+        });
+        assert_eq!(asked, pieces);
+    }
+
+    #[test]
+    fn submit_card_watch_failed_windows_reset_keeps_the_original_dirty_pages() {
+        let at = unsafe {
+            VirtualAlloc(std::ptr::null(), 2 * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+        } as usize;
+        assert_ne!(at, 0);
+        let p = at / PAGE;
+        let _hold = Asking::hold_all();
+        unsafe { ((at + KERNEL_PAGE) as *mut u8).write_volatile(1) };
+        let mut written = Vec::new();
+        // A reset extending beyond this reservation must fail before consuming
+        // its pages, so they are still returned by the original shorter ask.
+        assert!(!kernel_written_into(p, p + 3, &mut written));
+        assert!(written.is_empty());
+        assert!(kernel_written_into(p, p + 2, &mut written));
+        assert_eq!(written, [(p, 1 << 1)]);
+        assert_ne!(unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) }, 0);
+    }
+
+    #[test]
+    fn submit_card_watch_journals_real_writes_in_the_gap_and_after_the_reset() {
+        let _standing = lock_standing_asking();
+        let at = unsafe {
+            VirtualAlloc(std::ptr::null(), 3 * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+        } as usize;
+        assert_ne!(at, 0);
+        forget_test_range(at, 3 * PAGE);
+        let p = at / PAGE;
+        let pieces = [(p, p + 1), (p + 2, p + 3)];
+        let mut asked = Vec::new();
+        let mut written = Vec::new();
+        // Two 4 KiB parts of the otherwise unrequested middle 64 KiB page.
+        for off in [0, PAGE + KERNEL_PAGE, PAGE + 13 * KERNEL_PAGE, 2 * PAGE] {
+            unsafe { ((at + off) as *mut u8).write_volatile(1) };
+        }
+        let now = {
+            let _hold = Asking::hold_all();
+            ask_merged_runs(&pieces, [0..1, 1..2].into_iter(), 1, &mut asked, &mut written, kernel_written_into);
+            assert_eq!(asked, pieces);
+            written.sort_unstable();
+            assert_eq!(written, [(p, 1), (p + 1, (1 << 1) | (1 << 13)), (p + 2, 1)]);
+            note_shared(&written)
+        };
+        assert_eq!(writes_known(at + PAGE, at + 2 * PAGE), [(p + 1, now)]);
+
+        unsafe { ((at + PAGE) as *mut u8).write_volatile(2) };
+        let (new, notes) = writes(at + PAGE, at + 2 * PAGE, false).unwrap();
+        assert!(new > now);
+        assert_eq!(notes, [(p + 1, new)]);
+        forget_test_range(at, 3 * PAGE);
+        assert_ne!(unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) }, 0);
+    }
+
+    #[test]
+    fn submit_card_watch_held_holes_are_fast_but_unconfirmed_holes_are_not() {
+        let at = placeholder(3);
+        forget_test_range(at, 3 * BLOCK);
+        let first = at / BLOCK;
+        {
+            let g = guards();
+            for block in first..first + 3 {
+                VIEWS.set(block);
+                g.absent.insert(block);
+                g.held.insert(block);
+            }
+            assert!(clean_or_held(&g, first, first + 3));
+            g.held.remove(first + 1);
+            assert!(!clean_or_held(&g, first, first + 3));
+            g.held.insert(first + 1);
+        }
+        SUBMIT_GUARD_RECHECK_IN_TEST.set(Some(true));
+        assert_eq!(guard(at, at + 3 * BLOCK), Some(Vec::new()));
+        SUBMIT_GUARD_RECHECK_IN_TEST.set(None);
+        forget_test_range(at, 3 * BLOCK);
+        assert_ne!(unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) }, 0);
+    }
+
+    #[test]
+    fn submit_card_watch_rechecked_guards_still_report_alias_and_beside_writes() {
+        PORT_GUARD_IN_TEST.set(Some(true));
+        SUBMIT_GUARD_RECHECK_IN_TEST.set(Some(true));
+        let (section, a, b) = two_views(2 * BLOCK);
+        let first = a / BLOCK;
+        let busy = Claims::wait_for(&[first]);
+        assert_eq!(guard(a, a + 2 * BLOCK), Some(vec![first, first + 1]));
+        assert!(writable(a), "a reported block with a competing claim stays open");
+        drop(busy);
+        assert_eq!(guard(a, a + 2 * BLOCK), Some(vec![first]));
+        // The alias protections installed by the first query don't count
+        // as a clean read of b until its own reader takes the data.
+        assert_eq!(guard(b, b + 2 * BLOCK), Some(vec![b / BLOCK, b / BLOCK + 1]));
+
+        {
+            let g = guards_shared();
+            protect_claimed(&g, first, first + 2);
+            assert!(g.clean.all(first, first + 2));
+        }
+
+        unsafe { ((b + BLOCK + KERNEL_PAGE) as *mut u8).write_volatile(3) };
+        assert_eq!(guard(a, a + 2 * BLOCK), Some(vec![first + 1]));
+        assert_eq!(guard(a, a + 2 * BLOCK), Some(Vec::new()));
+
+        BESIDE.set(first);
+        assert_eq!(guard(a, a + 2 * BLOCK), Some(vec![first]));
+        assert_eq!(guard(a, a + 2 * BLOCK), Some(Vec::new()));
+        drop_views(section, &[a, b], 2 * BLOCK);
+        SUBMIT_GUARD_RECHECK_IN_TEST.set(None);
+        PORT_GUARD_IN_TEST.set(None);
+    }
 
     /// Clears stale process-global watch notes left at an address the OS just
     /// handed to a fresh test allocation.
