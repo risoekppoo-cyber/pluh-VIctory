@@ -726,9 +726,15 @@ fn probe_fresh_reuse(key: (u64, u32, u64), has_cbv: bool) {
     }
 }
 
-/// (`VICTORY_THIN_SPLIT=1`) Per-frame `heap_buffer_pass` incremental stats:
-/// `[0] looked_slots`, `[1] skipped_slots`, `[2] sweep_ns`, `[3] changed_slots`.
-static HEAP_SWEEP_SPLIT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// (`VICTORY_THIN_SPLIT=1`) Per-frame `post_loop` non-CBV sub-split:
+/// `[0] read_buf_ns`, `[1] read_tex_ns`, `[2] read_other_ns`, `[3] tabled_ns`,
+/// `[4] fallback_ns`, `[5] memo_ns`, `[6] read_buf_cnt`, `[7] read_tex_cnt`,
+/// `[8] read_other_cnt`, `[9] tabled_cnt`, `[10] fallback_cnt`, `[11] ready_skip_cnt`.
+static POST_LOOP_SPLIT: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+/// `[0] looked_slots`, `[1] skipped_slots`, `[2] sweep_ns`, `[3] changed_slots`,
+/// `[4] scan_ns`, `[5] look_ns`, `[6] spans_ns`, `[7] holes_ns`,
+/// `[8] look_made_now`, `[9] look_quick`, `[10] look_none`.
+static HEAP_SWEEP_SPLIT: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
 
 pub(crate) fn thin_split_line(frames: f64) {
     if !thin_split_on() || frames <= 0.0 {
@@ -752,8 +758,9 @@ pub(crate) fn thin_split_line(frames: f64) {
         ns(3),
         ns(4),
     );
+    let chg_src = crate::descriptor::host::buffer_chg_src_take();
     tracing::info!(
-        "thin bind/reuse split per frame (VICTORY_THIN_SPLIT=1, all threads): bind(early_tex {:.2}, pso_root_heap {:.2}, user_data {:.2}, root_views {:.2}, mem_ready {:.2}, host_lookup {:.2} ms); fresh_reuse(no_cbv {:.0}, has_cbv {:.0}, slots {:.0}, same_f_dup {:.0} [nocbv {:.0}], prev_f_dup {:.0} [nocbv {:.0}]); heap_sweep(looked {:.0}, skipped {:.0}, changed {:.0}, {:.2} ms)",
+        "thin bind/reuse split per frame (VICTORY_THIN_SPLIT=1, all threads): bind(early_tex {:.2}, pso_root_heap {:.2}, user_data {:.2}, root_views {:.2}, mem_ready {:.2}, host_lookup {:.2} ms); fresh_reuse(no_cbv {:.0}, has_cbv {:.0}, slots {:.0}, same_f_dup {:.0} [nocbv {:.0}], prev_f_dup {:.0} [nocbv {:.0}]); heap_sweep(looked {:.0}, skipped {:.0}, changed {:.0}, {:.2} ms [scan {:.2}, look {:.2}, spans {:.2}, holes {:.2}]; look[made {:.0}, quick {:.0}, none {:.0}]; chg_src[sync {:.0}, draw {:.0}, no_echo {:.0}, no_tab {:.0}])",
         bms(0),
         bms(1),
         bms(2),
@@ -771,6 +778,28 @@ pub(crate) fn thin_split_line(frames: f64) {
         hs(1),
         hs(3),
         hs(2) / 1_000_000.0,
+        hs(4) / 1_000_000.0,
+        hs(5) / 1_000_000.0,
+        hs(6) / 1_000_000.0,
+        hs(7) / 1_000_000.0,
+        hs(8),
+        hs(9),
+        hs(10),
+        chg_src[0] as f64 / frames,
+        chg_src[1] as f64 / frames,
+        chg_src[2] as f64 / frames,
+        chg_src[3] as f64 / frames,
+    );
+    let pl = |i: usize| POST_LOOP_SPLIT[i].swap(0, Ordering::Relaxed) as f64 / frames;
+    tracing::info!(
+        "post_loop sub-split per frame (VICTORY_THIN_SPLIT=1, all threads): buf {:.2} ms ({:.0}), tex {:.2} ms ({:.0}), other {:.2} ms ({:.0}), tabled {:.2} ms ({:.0}), fallback {:.2} ms ({:.0}), memo {:.2} ms, ready_skip {:.0}",
+        pl(0) / 1e6, pl(6),
+        pl(1) / 1e6, pl(7),
+        pl(2) / 1e6, pl(8),
+        pl(3) / 1e6, pl(9),
+        pl(4) / 1e6, pl(10),
+        pl(5) / 1e6,
+        pl(11),
     );
     crate::descriptor::host::list_views_split_line(frames);
     crate::pipeline::precomp_split_line(frames);
@@ -1168,6 +1197,137 @@ fn heap_spread() -> bool {
 #[derive(Default)]
 struct HeapRanges<T>(Vec<Option<(T, u64, u64)>>);
 
+struct ShadowSpanBucket<T> {
+    item: T,
+    entries: Vec<(u32, u64, u64)>,
+    from: u64,
+    to: u64,
+    dirty: bool,
+}
+
+/// Exact O(1)-per-slot per-shadow span index (`VICTORY_HEAP_SWEEP_FAST=1`).
+/// Avoids O(heap_slots) strided rescans of `HeapRanges` when `changed` touches
+/// slots across all `HEAP_ROUND` parts every frame.
+struct ShadowSpanIndex<T> {
+    by_key: crate::host::ByCopy<ShadowSpanBucket<T>>,
+    slot_pos: Vec<u32>,
+    dirty_keys: Vec<usize>,
+    views: u32,
+}
+
+impl<T> Default for ShadowSpanIndex<T> {
+    fn default() -> Self {
+        Self {
+            by_key: Default::default(),
+            slot_pos: Vec::new(),
+            dirty_keys: Vec::new(),
+            views: 0,
+        }
+    }
+}
+
+impl<T: Clone> ShadowSpanIndex<T> {
+    fn clear(&mut self) {
+        self.by_key.clear();
+        self.slot_pos.clear();
+        self.dirty_keys.clear();
+        self.views = 0;
+    }
+
+    fn remove(&mut self, slot: u32, old_key: usize, old_from: u64, old_to: u64) {
+        let s = slot as usize;
+        let pos = self.slot_pos.get(s).copied().unwrap_or(u32::MAX);
+        if pos == u32::MAX {
+            return;
+        }
+        self.slot_pos[s] = u32::MAX;
+        self.views = self.views.saturating_sub(1);
+        if let Some(bucket) = self.by_key.get_mut(&old_key) {
+            let pos = pos as usize;
+            debug_assert_eq!(bucket.entries[pos].0, slot);
+            bucket.entries.swap_remove(pos);
+            if pos < bucket.entries.len() {
+                let moved = bucket.entries[pos].0 as usize;
+                self.slot_pos[moved] = pos as u32;
+            }
+            if bucket.entries.is_empty() {
+                self.by_key.remove(&old_key);
+            } else if !bucket.dirty && (old_from == bucket.from || old_to == bucket.to) {
+                bucket.dirty = true;
+                self.dirty_keys.push(old_key);
+            }
+        }
+    }
+
+    fn insert(&mut self, slot: u32, key: usize, item: T, from: u64, to: u64) {
+        let s = slot as usize;
+        if s >= self.slot_pos.len() {
+            self.slot_pos.resize(s + 1, u32::MAX);
+        }
+        let bucket = self.by_key.entry(key).or_insert_with(|| ShadowSpanBucket {
+            item,
+            entries: Vec::new(),
+            from,
+            to,
+            dirty: false,
+        });
+        let pos = bucket.entries.len() as u32;
+        bucket.entries.push((slot, from, to));
+        self.slot_pos[s] = pos;
+        self.views += 1;
+        if !bucket.dirty {
+            bucket.from = bucket.from.min(from);
+            bucket.to = bucket.to.max(to);
+        }
+    }
+
+    fn update_same_key(&mut self, slot: u32, key: usize, old_from: u64, old_to: u64, new_from: u64, new_to: u64) {
+        if old_from == new_from && old_to == new_to {
+            return;
+        }
+        let pos = self.slot_pos[slot as usize] as usize;
+        if let Some(bucket) = self.by_key.get_mut(&key) {
+            debug_assert_eq!(bucket.entries[pos].0, slot);
+            bucket.entries[pos] = (slot, new_from, new_to);
+            if !bucket.dirty {
+                if (old_from == bucket.from && new_from > old_from)
+                    || (old_to == bucket.to && new_to < old_to)
+                {
+                    bucket.dirty = true;
+                    self.dirty_keys.push(key);
+                } else {
+                    bucket.from = bucket.from.min(new_from);
+                    bucket.to = bucket.to.max(new_to);
+                }
+            }
+        }
+    }
+
+    fn spans(&mut self) -> (crate::host::ByCopy<(T, u64, u64)>, u32) {
+        for key in self.dirty_keys.drain(..) {
+            if let Some(bucket) = self.by_key.get_mut(&key)
+                && bucket.dirty
+            {
+                bucket.dirty = false;
+                let mut min_f = u64::MAX;
+                let mut max_t = 0u64;
+                for &(_, f, t) in &bucket.entries {
+                    min_f = min_f.min(f);
+                    max_t = max_t.max(t);
+                }
+                bucket.from = min_f;
+                bucket.to = max_t;
+            }
+        }
+        let mut out: crate::host::ByCopy<(T, u64, u64)> =
+            std::collections::HashMap::with_capacity_and_hasher(self.by_key.len(), Default::default());
+        for (&key, bucket) in &self.by_key {
+            out.insert(key, (bucket.item.clone(), bucket.from, bucket.to));
+        }
+        (out, self.views)
+    }
+}
+
 /// Descriptor-derived references belong to the heap that produced them.
 pub(crate) struct BufferSweep {
     passes: u64,
@@ -1178,6 +1338,8 @@ pub(crate) struct BufferSweep {
     /// Per-part `(views_forgotten_epoch, loose_overlap_epoch)` at the last full
     /// verification of that part (`VICTORY_HEAP_SWEEP_FAST=1`).
     part_epochs: [(u64, u64); HEAP_ROUND as usize],
+    /// Exact O(1)-per-change per-shadow span index (`VICTORY_HEAP_SWEEP_FAST=1`).
+    shadow_index: ShadowSpanIndex<std::sync::Arc<crate::shadow::Shadow>>,
     // Per-part (`slot % HEAP_ROUND`) cached spans and view counts, so each
     // frame does not rescan every slot in `ranges`.
     part_spans: [crate::host::ByCopy<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>; HEAP_ROUND as usize],
@@ -1194,6 +1356,7 @@ impl Default for BufferSweep {
             ranges: HeapRanges(Vec::new()),
             slot_keys: Vec::new(),
             part_epochs: [(u64::MAX, u64::MAX); HEAP_ROUND as usize],
+            shadow_index: ShadowSpanIndex::default(),
             part_spans: std::array::from_fn(|_| Default::default()),
             part_views: [0; HEAP_ROUND as usize],
             dirty_parts: 0,
@@ -1232,6 +1395,7 @@ impl BufferSweep {
         self.ranges.0.clear();
         self.slot_keys.clear();
         self.part_epochs = [(u64::MAX, u64::MAX); HEAP_ROUND as usize];
+        self.shadow_index.clear();
         for spans in &mut self.part_spans {
             spans.clear();
         }
@@ -1266,6 +1430,61 @@ impl BufferSweep {
         self.part_spans[p].clear();
         self.part_views[p] = 0;
         self.dirty_parts &= !(1u16 << p);
+    }
+
+    fn forget_part_fast(&mut self, part: u32) {
+        let mut idx = part as usize;
+        while idx < self.ranges.0.len() {
+            if let Some((shadow, from, to)) = self.ranges.0[idx].take() {
+                let key = std::sync::Arc::as_ptr(&shadow) as usize;
+                self.shadow_index.remove(idx as u32, key, from, to);
+            }
+            idx += HEAP_ROUND as usize;
+        }
+        self.slot_keys
+            .iter_mut()
+            .skip(part as usize)
+            .step_by(HEAP_ROUND as usize)
+            .for_each(|k| *k = 0);
+    }
+
+    fn set_fast(&mut self, slot: u32, range: Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>) {
+        let existing = self.ranges.0.get(slot as usize).and_then(|o| o.as_ref());
+        match (existing, &range) {
+            (None, None) => return,
+            (Some((os, of, ot)), Some((ns, nf, nt)))
+                if std::sync::Arc::as_ptr(os) == std::sync::Arc::as_ptr(ns) && of == nf && ot == nt =>
+            {
+                return;
+            }
+            _ => {}
+        }
+        let old = self.ranges.replace(slot, range.clone());
+        match (old, range) {
+            (Some((os, of, ot)), Some((ns, nf, nt))) => {
+                let old_key = std::sync::Arc::as_ptr(&os) as usize;
+                let new_key = std::sync::Arc::as_ptr(&ns) as usize;
+                if old_key == new_key {
+                    self.shadow_index.update_same_key(slot, old_key, of, ot, nf, nt);
+                } else {
+                    self.shadow_index.remove(slot, old_key, of, ot);
+                    self.shadow_index.insert(slot, new_key, ns, nf, nt);
+                }
+            }
+            (Some((os, of, ot)), None) => {
+                let old_key = std::sync::Arc::as_ptr(&os) as usize;
+                self.shadow_index.remove(slot, old_key, of, ot);
+            }
+            (None, Some((ns, nf, nt))) => {
+                let new_key = std::sync::Arc::as_ptr(&ns) as usize;
+                self.shadow_index.insert(slot, new_key, ns, nf, nt);
+            }
+            (None, None) => {}
+        }
+    }
+
+    fn spans_fast(&mut self) -> (crate::host::ByCopy<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>, u32) {
+        self.shadow_index.spans()
     }
 
     fn set(&mut self, slot: u32, range: Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>) {
@@ -1373,7 +1592,7 @@ impl<T> HeapRanges<T> {
 
 #[cfg(test)]
 mod heap_range_tests {
-    use super::{HEAP_ROUND, HeapRanges, heap_sweep_slot_unchanged};
+    use super::{HEAP_ROUND, HeapRanges, ShadowSpanIndex, heap_sweep_slot_unchanged};
 
     /// Deterministic matrix covering every lifetime, invalidation and fallback
     /// condition for `VICTORY_HEAP_SWEEP_FAST=1` incremental slot skip.
@@ -1456,6 +1675,86 @@ mod heap_range_tests {
         assert!(ranges.ranges().all(|r| r.1 != 0), "a slot not looked at in a round");
         ranges.set(3, None);
         assert_eq!(ranges.ranges().count(), SLOTS.div_ceil(3) as usize - 1);
+    }
+
+    /// 5,000-step randomized equivalence test proving `ShadowSpanIndex` matches
+    /// a full brute-force scan across insert, update, shrink, shadow switch,
+    /// remove, part-forget, and clear operations.
+    #[test]
+    fn shadow_span_index_matches_full_scan_exactly() {
+        const SLOTS: usize = 256;
+        const SHADOWS: usize = 16;
+        let mut ranges: HeapRanges<usize> = HeapRanges(Vec::new());
+        let mut idx: ShadowSpanIndex<usize> = ShadowSpanIndex::default();
+        let mut seed = 0x5EED_CAFE_1234_5678u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed
+        };
+
+        let check = |ranges: &HeapRanges<usize>, idx: &mut ShadowSpanIndex<usize>| {
+            let mut expected: std::collections::HashMap<usize, (u64, u64)> = Default::default();
+            let mut exp_views = 0u32;
+            for &(key, from, to) in ranges.ranges() {
+                exp_views += 1;
+                let e = expected.entry(key).or_insert((from, to));
+                e.0 = e.0.min(from);
+                e.1 = e.1.max(to);
+            }
+            let (got, got_views) = idx.spans();
+            assert_eq!(got_views, exp_views);
+            assert_eq!(got.len(), expected.len());
+            for (k, (ef, et)) in expected {
+                let &(item, gf, gt) = got.get(&k).expect("missing shadow key");
+                assert_eq!(item, k);
+                assert_eq!((gf, gt), (ef, et));
+            }
+        };
+
+        for step in 0..5000 {
+            let op = next() % 100;
+            if op == 0 {
+                ranges.0.clear();
+                idx.clear();
+            } else if op < 5 {
+                let part = (next() % HEAP_ROUND) as u32;
+                let mut i = part as usize;
+                while i < ranges.0.len() {
+                    if let Some((k, f, t)) = ranges.0[i].take() {
+                        idx.remove(i as u32, k, f, t);
+                    }
+                    i += HEAP_ROUND as usize;
+                }
+            } else {
+                let slot = (next() as usize % SLOTS) as u32;
+                let new_val = if op < 30 {
+                    None
+                } else {
+                    let key = 1 + (next() as usize % SHADOWS);
+                    let a = next() % 1000;
+                    let b = a + 1 + (next() % 500);
+                    Some((key, a, b))
+                };
+                let old = ranges.replace(slot, new_val);
+                match (old, new_val) {
+                    (Some((ok, of, ot)), Some((nk, nf, nt))) => {
+                        if ok == nk {
+                            idx.update_same_key(slot, ok, of, ot, nf, nt);
+                        } else {
+                            idx.remove(slot, ok, of, ot);
+                            idx.insert(slot, nk, nk, nf, nt);
+                        }
+                    }
+                    (Some((ok, of, ot)), None) => idx.remove(slot, ok, of, ot),
+                    (None, Some((nk, nf, nt))) => idx.insert(slot, nk, nk, nf, nt),
+                    (None, None) => {}
+                }
+            }
+            if step % 17 == 0 {
+                check(&ranges, &mut idx);
+            }
+        }
+        check(&ranges, &mut idx);
     }
 
     /// The spans of 4,400 copies from the ranges of 72,000 slots, as a pass
@@ -2012,10 +2311,23 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
             changed_sorted.sort_unstable();
             changed_sorted.dedup();
             let mut to_look = Vec::with_capacity(changed_sorted.len() + 64);
+            let mut tabled_clear = Vec::new();
             let mut scan = |is_live: &dyn Fn(u64) -> bool| {
+                let mut chg_i = 0usize;
                 for &index in &part_slots {
-                    let in_changed = changed_sorted.binary_search(&index).is_ok();
+                    while chg_i < changed_sorted.len() && changed_sorted[chg_i] < index {
+                        chg_i += 1;
+                    }
+                    let copied_tabled = host.copied_tabled(index, frame);
                     let cached = kept.ranges.0.get(index as usize).and_then(|o| o.as_ref());
+                    if copied_tabled {
+                        if cached.is_some() {
+                            tabled_clear.push(index);
+                        }
+                        skipped_slots += 1;
+                        continue;
+                    }
+                    let in_changed = chg_i < changed_sorted.len() && changed_sorted[chg_i] == index;
                     let (has_range, shadow_stale) = match cached {
                         Some((s, _, _)) => (true, s.is_stale()),
                         None => (false, false),
@@ -2026,7 +2338,6 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
                         .and_then(crate::descriptor::slot_record_key)
                         .unwrap_or(0);
                     let quick_key = host.quick_key(index);
-                    let copied_tabled = host.copied_tabled(index, frame);
                     let view_live = !need_live_check || (live_key != 0 && is_live(live_key));
                     if heap_sweep_slot_unchanged(
                         has_range,
@@ -2051,17 +2362,30 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
             }
             for &index in &changed_sorted {
                 if index % (HEAP_ROUND as u32) != part {
-                    to_look.push(index);
+                    if host.copied_tabled(index, frame) {
+                        if kept.ranges.0.get(index as usize).is_some_and(|o| o.is_some()) {
+                            tabled_clear.push(index);
+                        }
+                        skipped_slots += 1;
+                    } else {
+                        to_look.push(index);
+                    }
                 }
+            }
+            for index in tabled_clear {
+                kept.set_fast(index, None);
+                kept.set_key(index, 0);
             }
             kept.part_epochs[part as usize] = cur_epochs;
             to_look
         } else {
             // The written ones, and this pass's part of the others (deduplicated so
             // slots in both `part` and `changed` are not looked up twice).
-            kept.forget_part(part);
             if fast_sweep {
+                kept.forget_part_fast(part);
                 kept.part_epochs[part as usize] = cur_epochs;
+            } else {
+                kept.forget_part(part);
             }
             let mut slots = host.buffer_slots_of::<{ HEAP_ROUND as u32 }>(part);
             if !changed.is_empty() {
@@ -2076,6 +2400,13 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     };
     kept.passes += 1;
     let looked_slots = slots.len() as u64;
+    let split_on = thin_split_on();
+    let after_scan = split_on.then(std::time::Instant::now);
+    let look_stats = [
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+    ];
     // Whether the device was there before the pass: a view that removes
     // it is named below.
     static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -2092,44 +2423,60 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         }
     }
     let heap = Shared(heap);
-    // What a slot of the title's shows: its copy and range, and whether it is
-    // an unordered view.
+    // What a slot of the title's shows: its copy and range, whether it is an
+    // unordered view, and the exact record key mirrored.
     let look = |index: u32| {
         // A draw's table's: the draw brings what it reads up to date.
         if host.copied_tabled(index, frame) {
+            if split_on {
+                look_stats[2].fetch_add(1, Ordering::Relaxed);
+            }
             return None;
         }
-        let view = host.mirror(index, heap.handle(index)?, true)?;
+        let Some((view, key, made_now)) = heap
+            .handle(index)
+            .and_then(|handle| host.mirror_for_buffer_pass(index, handle))
+        else {
+            if split_on {
+                look_stats[2].fetch_add(1, Ordering::Relaxed);
+            }
+            return None;
+        };
+        if split_on {
+            look_stats[usize::from(!made_now)].fetch_add(1, Ordering::Relaxed);
+        }
         // The copy the slot shows (`buffer_copy`), not the one the
         // view's range alone would find.
-        let (shadow, address, len) = crate::descriptor::host::buffer_copy(&view)?;
+        let Some((shadow, address, len)) = crate::descriptor::host::buffer_copy(&view) else {
+            return None;
+        };
         #[cfg(feature = "diagnostics")]
         if host.shows(index, &shadow.buffer) == Some(false) {
             HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
         }
         let written = crate::picked::on() && view_kind(&view) == Some(ResourceType::Uav);
-        Some(((shadow, address, address + len), written))
+        Some(((shadow, address, address + len), written, key))
     };
     // Some slots at a time, on several threads.
     const AT_A_TIME: usize = 256;
     if incremental_skip && slots.len() <= AT_A_TIME {
         for &index in &slots {
             let shows = look(index);
-            let key = if shows.is_some() {
-                heap.handle(index)
-                    .and_then(crate::descriptor::slot_record_key)
-                    .unwrap_or(0)
-            } else {
-                0
-            };
-            let range = shows.map(|(range, written)| {
-                if written {
-                    unordered.push(range.clone());
+            let (range, key) = match shows {
+                Some((range, written, key)) => {
+                    if written {
+                        unordered.push(range.clone());
+                    }
+                    (Some(range), key)
                 }
-                range
-            });
-            kept.set(index, range);
-            kept.set_key(index, key);
+                None => (None, 0),
+            };
+            if fast_sweep {
+                kept.set_fast(index, range);
+                kept.set_key(index, key);
+            } else {
+                kept.set(index, range);
+            }
         }
     } else {
         let parts: Vec<&[u32]> = slots.chunks(AT_A_TIME).collect();
@@ -2137,17 +2484,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         crate::land::each_view(false, parts.len(), &|n| {
             let looked: Vec<_> = parts[n]
                 .iter()
-                .map(|&index| {
-                    let res = look(index);
-                    let key = if fast_sweep && res.is_some() {
-                        heap.handle(index)
-                            .and_then(crate::descriptor::slot_record_key)
-                            .unwrap_or(0)
-                    } else {
-                        0
-                    };
-                    (index, res, key)
-                })
+                .map(|&index| (index, look(index)))
                 .collect();
             // (After each piece while the device lives: a cheap query.)
             if alive
@@ -2164,19 +2501,25 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
             }
             let _ = found[n].set(looked);
         });
-        for (index, shows, key) in found.into_iter().filter_map(std::sync::OnceLock::into_inner).flatten() {
-            let range = shows.map(|(range, written)| {
-                if written {
-                    unordered.push(range.clone());
+        for (index, shows) in found.into_iter().filter_map(std::sync::OnceLock::into_inner).flatten() {
+            let (range, key) = match shows {
+                Some((range, written, key)) => {
+                    if written {
+                        unordered.push(range.clone());
+                    }
+                    (Some(range), key)
                 }
-                range
-            });
-            kept.set(index, range);
+                None => (None, 0),
+            };
             if fast_sweep {
+                kept.set_fast(index, range);
                 kept.set_key(index, key);
+            } else {
+                kept.set(index, range);
             }
         }
     }
+    let after_look = split_on.then(std::time::Instant::now);
     if crate::picked::on() {
         crate::picked::shown(unordered, all);
     }
@@ -2184,7 +2527,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let looked = std::time::Instant::now();
     // Per host copy, the span its picked views cover (merged from the cached
     // per-part spans rather than rescanning every slot in `ranges`).
-    let (spans, views) = kept.spans();
+    let (spans, views) = if fast_sweep { kept.spans_fast() } else { kept.spans() };
     let bytes: u64 = spans.values().map(|s| s.2 - s.1).sum();
     // Memory that is not write-watched is copied whole by every refresh.
     // It was once refreshed only every 120 frames (unmapped pages read
@@ -2216,12 +2559,21 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     drop(kept);
     #[cfg(feature = "diagnostics")]
     let refreshed = std::time::Instant::now();
+    let after_spans = split_on.then(std::time::Instant::now);
     crate::watch::look_at_holes();
-    if thin_split_on() {
+    if let (Some(t_scan), Some(t_look), Some(t_spans)) = (after_scan, after_look, after_spans) {
+        let end = std::time::Instant::now();
         HEAP_SWEEP_SPLIT[0].fetch_add(looked_slots, Ordering::Relaxed);
         HEAP_SWEEP_SPLIT[1].fetch_add(skipped_slots, Ordering::Relaxed);
-        HEAP_SWEEP_SPLIT[2].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        HEAP_SWEEP_SPLIT[2].fetch_add((end - started).as_nanos() as u64, Ordering::Relaxed);
         HEAP_SWEEP_SPLIT[3].fetch_add(changed_len, Ordering::Relaxed);
+        HEAP_SWEEP_SPLIT[4].fetch_add((t_scan - started).as_nanos() as u64, Ordering::Relaxed);
+        HEAP_SWEEP_SPLIT[5].fetch_add((t_look - t_scan).as_nanos() as u64, Ordering::Relaxed);
+        HEAP_SWEEP_SPLIT[6].fetch_add((t_spans - t_look).as_nanos() as u64, Ordering::Relaxed);
+        HEAP_SWEEP_SPLIT[7].fetch_add((end - t_spans).as_nanos() as u64, Ordering::Relaxed);
+        HEAP_SWEEP_SPLIT[8].fetch_add(look_stats[0].load(Ordering::Relaxed), Ordering::Relaxed);
+        HEAP_SWEEP_SPLIT[9].fetch_add(look_stats[1].load(Ordering::Relaxed), Ordering::Relaxed);
+        HEAP_SWEEP_SPLIT[10].fetch_add(look_stats[2].load(Ordering::Relaxed), Ordering::Relaxed);
     }
     #[cfg(feature = "diagnostics")]
     for (sum, time) in HEAP_SPLIT.iter().zip([looked - started, refreshed - looked]) {
@@ -6847,12 +7199,19 @@ impl State {
                                 }
                             }
                         } else if kind == ResourceType::Srv && listed.ready.0 == list.epoch() && listed.ready.1 == tested.0 {
+                            if split {
+                                POST_LOOP_SPLIT[11].fetch_add(1, Ordering::Relaxed);
+                            }
                             if listed.ready.2 {
                                 TESTED_DEPTH.set((tested.0, true));
                             }
                         } else {
                             let handle = table + u64::from(k) * 32;
+                            let tm = split.then(std::time::Instant::now);
                             let memo = if table_memo_slots() { self.entry_begin(list, handle, kind) } else { EntryMemo::Off };
+                            if let Some(t) = tm {
+                                POST_LOOP_SPLIT[5].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                            }
                             if !matches!(memo, EntryMemo::Skip) {
                                 let known_unaliased = fast && !listed.aliased;
                                 let run_read = |view: &View,
@@ -6861,20 +7220,33 @@ impl State {
                                     let _ = crate::residency::take_staging_deferred();
                                     let tested = TESTED_DEPTH.get();
                                     TESTED_DEPTH.set((tested.0, false));
+                                    let tr = split.then(std::time::Instant::now);
                                     if let Some(buf) = cached_buf {
                                         group.entry(k).map_or_else(
                                             || readable_buffer(list, kind, buf),
                                             |u| readable_entry_buffer(list, u, buf),
                                         );
+                                        if let Some(t) = tr {
+                                            POST_LOOP_SPLIT[0].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                                            POST_LOOP_SPLIT[6].fetch_add(1, Ordering::Relaxed);
+                                        }
                                     } else if let Some((res, first_mip)) = cached_placed
                                         && kind == ResourceType::Srv
                                     {
                                         readable_srv_texture(list, res, first_mip, known_unaliased);
+                                        if let Some(t) = tr {
+                                            POST_LOOP_SPLIT[1].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                                            POST_LOOP_SPLIT[7].fetch_add(1, Ordering::Relaxed);
+                                        }
                                     } else {
                                         group.entry(k).map_or_else(
                                             || readable_with_alias(list, kind, view, known_unaliased),
                                             |u| readable_entry_with_alias(list, u, view, known_unaliased),
                                         );
+                                        if let Some(t) = tr {
+                                            POST_LOOP_SPLIT[2].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                                            POST_LOOP_SPLIT[8].fetch_add(1, Ordering::Relaxed);
+                                        }
                                     }
                                     let depth = TESTED_DEPTH.get().1;
                                     TESTED_DEPTH.set((tested.0, tested.1 || depth));
@@ -6900,10 +7272,15 @@ impl State {
                                 && kind.is_some()
                                 && host.texture_slot_queued(title + k)))
                     {
+                        let tt = split.then(std::time::Instant::now);
                         listed.tabled = Some((title + k, kind.is_some()));
                         host.texture_slot_tabled(title + k, kind.is_some());
                         if kind.is_some() {
                             host.mirror_after(list, title + k, table + u64::from(k) * 32);
+                        }
+                        if let Some(t) = tt {
+                            POST_LOOP_SPLIT[3].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                            POST_LOOP_SPLIT[9].fetch_add(1, Ordering::Relaxed);
                         }
                     }
                     if was != (listed.ready, listed.tabled) {
@@ -6953,12 +7330,17 @@ impl State {
                     }
                     continue;
                 }
+                let t_fb = split.then(std::time::Instant::now);
                 let used = group.entry(k);
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
                         let requested = size;
                         let Some(trimmed) = crate::descriptor::host::constant_range(address, size) else {
                             host.make_null(index);
+                            if let Some(t) = t_fb {
+                                POST_LOOP_SPLIT[4].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                                POST_LOOP_SPLIT[10].fetch_add(1, Ordering::Relaxed);
+                            }
                             continue;
                         };
                         let start = address as usize;
@@ -6966,11 +7348,19 @@ impl State {
                         if let Some((buffer, gpu, serial)) = list.produced_constants(start, end) {
                             host.constant_at(index, &buffer, gpu, trimmed);
                             constants.push((start, end, serial));
+                            if let Some(t) = t_fb {
+                                POST_LOOP_SPLIT[4].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                                POST_LOOP_SPLIT[10].fetch_add(1, Ordering::Relaxed);
+                            }
                             continue;
                         }
                         let slot = (std::ptr::from_ref(heap) as usize, index);
                         let Some((_, len)) = table_constant_scratch(list, host, index, address, size, slot) else {
                             host.make_null(index);
+                            if let Some(t) = t_fb {
+                                POST_LOOP_SPLIT[4].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                                POST_LOOP_SPLIT[10].fetch_add(1, Ordering::Relaxed);
+                            }
                             continue;
                         };
                         constants.push((start, start.saturating_add(len as usize), 0));
@@ -7018,6 +7408,10 @@ impl State {
                             once!(slot, "a table entry without a view");
                         }
                     }
+                }
+                if let Some(t) = t_fb {
+                    POST_LOOP_SPLIT[4].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    POST_LOOP_SPLIT[10].fetch_add(1, Ordering::Relaxed);
                 }
             }
             if let Some(t) = t_loop {

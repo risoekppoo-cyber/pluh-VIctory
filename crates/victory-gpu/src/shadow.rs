@@ -4618,10 +4618,14 @@ impl Shadow {
         }
     }
 
-    /// Marks this shadow as no longer present in active lookup tables.
+    /// Marks this shadow as no longer present in active lookup tables, and
+    /// bumps `copies_invalidated` AFTER the Release store so any reader that
+    /// loads the new `copies_invalidated_epoch()` with Acquire is guaranteed
+    /// to observe `is_stale() == true`.
     #[inline]
     pub(crate) fn mark_stale(&self) {
         self.stale.store(true, Ordering::Release);
+        crate::host::copies_invalidated();
     }
 
     /// Whether this shadow has been removed from active lookup tables.
@@ -4695,6 +4699,27 @@ impl Shadow {
             WC_LEFT.fetch_add(len, Ordering::Relaxed);
         }
         list.defer_gpu_write(self, address as usize, len as usize);
+    }
+
+    /// Combines [`Shadow::refresh`] and [`Shadow::gpu_writes`] under one
+    /// `list.deferred()` lock in the common path (`VICTORY_THIN_FAST=1`).
+    pub(crate) fn refresh_and_gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        let clamped = len.min(self.start + self.len - address);
+        if self.place.is_some()
+            || clamped == 0
+            || (crate::gpu_ro::enabled()
+                && crate::gpu_ro::overlaps(address as usize, (address as usize).saturating_add(clamped as usize)))
+        {
+            self.refresh(list, address, len);
+            self.gpu_writes(list, address, len);
+            return;
+        }
+        let wc_skip = self.wc_no_readback();
+        self.written.store(true, Ordering::Relaxed);
+        if wc_skip {
+            WC_LEFT.fetch_add(clamped, Ordering::Relaxed);
+        }
+        list.defer_refresh_and_gpu_write(self, address as usize, clamped as usize);
     }
 
     /// Whether shader writes into this copy stay on the card without being

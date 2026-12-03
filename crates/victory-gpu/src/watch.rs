@@ -953,12 +953,16 @@ pub(crate) fn ask_split_line(frames: f64) {
     let gw: [u64; 16] = std::array::from_fn(|i| GUARDS_W_SPLIT[i].swap(0, std::sync::atomic::Ordering::Relaxed));
     let cnt = |i: usize| gw[i] as f64 / frames;
     let ms = |i: usize| gw[8 + i] as f64 / (1e6 * frames);
+    let gs = |i: usize| GUARD_SPLIT[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames;
     tracing::info!(
-        "GUARDS.write() by site per frame (VICTORY_SUBMIT_SPLIT=1): writing {:.2}ms({:.1}), kw {:.2}ms({:.1}), kdrop {:.2}ms({:.1}), changed {:.2}ms({:.1}), freed {:.2}ms({:.1}), vmap {:.2}ms({:.1}), came {:.2}ms({:.1}), other {:.2}ms({:.1})",
+        "GUARDS.write() by site per frame (VICTORY_SUBMIT_SPLIT=1): writing {:.2}ms({:.1}), kw {:.2}ms({:.1}), kdrop {:.2}ms({:.1}), changed {:.2}ms({:.1}), freed {:.2}ms({:.1}), vmap {:.2}ms({:.1}), came {:.2}ms({:.1}), other {:.2}ms({:.1}) | guard_sub(calls {:.0}, clean_fast {:.0}, held {:.0}, written_blk {:.0}, prot_runs {:.0}, covers {:.0})",
         ms(0), cnt(0), ms(1), cnt(1), ms(2), cnt(2), ms(3), cnt(3),
         ms(4), cnt(4), ms(5), cnt(5), ms(6), cnt(6), ms(7), cnt(7),
+        gs(0), gs(1), gs(2), gs(3), gs(4), gs(5),
     );
 }
+
+static GUARD_SPLIT: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
 fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
     let mut pages = Vec::new();
@@ -4193,6 +4197,10 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     }
     install();
     if shared {
+        let g_split = crate::host::submit_split_on();
+        if g_split {
+            GUARD_SPLIT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         let g = guards_timed_shared();
         let all_clean = if sub_fast {
             g.clean.all(first, last)
@@ -4200,6 +4208,9 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
             g.clean.range(first..last).count() == last - first
         };
         if all_clean && !BESIDE.any(first, last) && !unsettled(first, last) {
+            if g_split {
+                GUARD_SPLIT[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             #[cfg(feature = "diagnostics")]
             tally(3, 1);
             return Some(Vec::new());
@@ -4364,6 +4375,10 @@ fn guard_shared(first: usize, last: usize, came: &[(usize, bool)], rest: std::ti
 
 fn guard_shared_held(g: std::sync::RwLockReadGuard<'static, Guards>, first: usize, last: usize, rest: std::time::Duration) -> Vec<usize> {
     port6_count(P6_GUARDS, 1);
+    let g_split = crate::host::submit_split_on();
+    if g_split {
+        GUARD_SPLIT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     // (Renderer port #6: known for a view from now on, serialized against
     // `title_memory_changed` / `title_memory_freed` / `title_memory_allocated`
     // via `GUARDS` and skipping blocks currently being unmapped or foreign.)
@@ -4385,16 +4400,25 @@ fn guard_shared_held(g: std::sync::RwLockReadGuard<'static, Guards>, first: usiz
         let known = (g.clean.word(word) & !BESIDE.word(word) | g.absent.word(word)) & !OPENING.word(word) & !TOLD.word(word);
         written.extend(BitsOf(!known & in_word(word * 64, first, last)).map(|bit| word * 64 + bit));
     }
+    if g_split {
+        GUARD_SPLIT[3].fetch_add(written.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
     let mut run: Option<(usize, usize)> = None;
     for &block in &written {
         if let Some((from, to)) = run
             && to != block
         {
+            if g_split {
+                GUARD_SPLIT[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             protect_claimed(&g, from, to);
             run = None;
         }
         if unsettled(block, block + 1) {
             if let Some((from, to)) = run.take() {
+                if g_split {
+                    GUARD_SPLIT[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
                 protect_claimed(&g, from, to);
             }
             continue;
@@ -4405,10 +4429,16 @@ fn guard_shared_held(g: std::sync::RwLockReadGuard<'static, Guards>, first: usiz
         }
         if g.protected.contains(block) {
             if let Some((from, to)) = run.take() {
+                if g_split {
+                    GUARD_SPLIT[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
                 protect_claimed(&g, from, to);
             }
             if g.clean.contains(block) {
                 continue;
+            }
+            if g_split {
+                GUARD_SPLIT[5].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             // (No other claim is held here.)
             let mut claims = Claims::wait_for(&[block]);
@@ -4422,10 +4452,16 @@ fn guard_shared_held(g: std::sync::RwLockReadGuard<'static, Guards>, first: usiz
         {
             run = Some((run.map_or(block, |r| r.0), block + 1));
         } else if let Some((from, to)) = run.take() {
+            if g_split {
+                GUARD_SPLIT[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             protect_claimed(&g, from, to);
         }
     }
     if let Some((from, to)) = run {
+        if g_split {
+            GUARD_SPLIT[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         protect_claimed(&g, from, to);
     }
     drop(g);

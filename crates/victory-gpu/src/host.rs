@@ -716,22 +716,53 @@ fn sweep() {
     let _ = crate::residency::tick(vram);
 }
 
+/// (`VICTORY_THIN_FAST=1`, default off) Combined CPU fast paths for recording
+/// (`post_loop` buffer SRV readiness + coalesced UAV refresh/gpu_write) and
+/// submit (`flush_all` 64-span chunked `JOURNAL.read()` batching).
+#[inline]
+pub(crate) fn thin_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_THIN_FAST").is_some_and(|v| v == "1"))
+}
+
 /// The number of the newest submission begun, and of the newest of which all
 /// before it have finished too.
 pub(crate) fn submissions() -> (u64, u64) {
     (STARTED.load(Ordering::Acquire), FINISHED.load(Ordering::Acquire))
 }
 
+/// The submission number at which an object retired with `started` submissions
+/// begun and `queued` the title made and the host has not begun may be reused:
+/// the last of those, [`bury_lag`] submissions later. Pure, so a test can pin
+/// both sides of the boundary without a card ([`quarantine_met`]).
+pub(crate) fn quarantine_at(started: u64, queued: u64, lag: u64) -> u64 {
+    started + queued + lag
+}
+
 /// The submission number at which an object retired now may be reused safely,
 /// accounting for queued submissions and [`bury_lag`].
 pub(crate) fn quarantine_until() -> u64 {
-    STARTED.load(Ordering::Acquire) + crate::queue::queued() + bury_lag()
+    quarantine_at(STARTED.load(Ordering::Acquire), crate::queue::queued(), bury_lag())
+}
+
+/// The newest submission the host has seen finish ([`FINISHED`]): the
+/// completion observation every reuse waits for.
+pub(crate) fn finished() -> u64 {
+    FINISHED.load(Ordering::Acquire)
 }
 
 /// Whether the GPU has completed submissions through `until` (returned by
 /// [`quarantine_until`]).
 pub(crate) fn quarantine_ready(until: u64) -> bool {
-    FINISHED.load(Ordering::Acquire) >= until
+    quarantine_met(finished(), until)
+}
+
+/// Whether a completion observation of `finished` covers `until`, the
+/// submission [`quarantine_at`] named: inclusive, so an object is reusable
+/// once the last submission that could still name it has finished, and not one
+/// submission earlier. Pure, for the test that pins the boundary.
+pub(crate) fn quarantine_met(finished: u64, until: u64) -> bool {
+    finished >= until
 }
 
 /// Drops `object` once every submission running now has finished: at once
@@ -11255,6 +11286,34 @@ impl HostList {
         deferred.copies.push(Step::GpuWrite(shadow.clone(), address, len));
     }
 
+    /// Combines [`HostList::defer_refresh`] and [`HostList::defer_gpu_write`]
+    /// under one `deferred` mutex acquisition (`VICTORY_THIN_FAST=1`).
+    pub(crate) fn defer_refresh_and_gpu_write(
+        &self,
+        shadow: &std::sync::Arc<crate::shadow::Shadow>,
+        address: usize,
+        len: usize,
+    ) {
+        let mut deferred = self.deferred();
+        let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
+        if deferred.refreshed.insert(key) {
+            deferred
+                .copies
+                .push(Step::Refresh(shadow.clone(), address, len));
+        }
+        #[cfg(feature = "diagnostics")]
+        deferred.no_store.note(key.0, address, len);
+        if self.constant_commands.is_some() && deferred.constant_producers.declares(shadow, address, len) {
+            self.constant_writes.fetch_add(1, Ordering::Relaxed);
+        }
+        if !deferred.gpu_written.insert(key) && declare_once() {
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::GpuWritesAgain, 1);
+            return;
+        }
+        deferred.copies.push(Step::GpuWrite(shadow.clone(), address, len));
+    }
+
     /// A read back: once the list has run, `rows` rows of `row` bytes go
     /// from `buffer` (rows 256-byte pitched, see `PlacedFootprint::host_rows`)
     /// to title memory at `dst`, pitched `pitch`. The buffer lives until
@@ -13718,14 +13777,61 @@ impl Batch {
             if light {
                 // A number to a free thread, not a job to each copy.
                 let refreshes = std::mem::take(&mut self.refreshes);
-                crate::shadow::wide_each(refreshes.len(), move |i| {
-                    let (shadow, from, to) = &refreshes[i];
-                    if (refreshes.len() > FEW || beside) && shadow.nothing_new(*from, *to - *from) {
-                        FLUSHES[2].fetch_add(1, Ordering::Relaxed);
-                        return;
-                    }
-                    Self::update(shadow, *from, *to);
-                });
+                if thin_fast() && !cfg!(feature = "diagnostics") && refreshes.len() >= 64 && (refreshes.len() > FEW || beside) {
+                    const CHUNK: usize = 64;
+                    let chunks = refreshes.len().div_ceil(CHUNK);
+                    crate::shadow::wide_each(chunks, move |c| {
+                        use crate::shadow::NothingNewPrep;
+                        let slice = &refreshes[c * CHUNK..(c * CHUNK + CHUNK).min(refreshes.len())];
+                        let mut state = [1u8; CHUNK];
+                        let mut floor_checks = [(0usize, 0usize, 0usize, 0u64); CHUNK];
+                        let mut n_floor = 0usize;
+                        for (j, (shadow, from, to)) in slice.iter().enumerate() {
+                            match shadow.nothing_new_prep(*from, *to - *from) {
+                                NothingNewPrep::Clean => state[j] = 0,
+                                NothingNewPrep::Dirty => state[j] = 1,
+                                NothingNewPrep::CheckFloor { from, to, floor } => {
+                                    floor_checks[n_floor] = (j, from, to, floor);
+                                    n_floor += 1;
+                                    state[j] = 2;
+                                }
+                                NothingNewPrep::Fallback => state[j] = 2,
+                            }
+                        }
+                        if n_floor > 0 {
+                            let j_guard = crate::watch::journal_read();
+                            for &(idx, from, to, floor) in &floor_checks[..n_floor] {
+                                if crate::watch::nothing_new_floor(&j_guard, from, to, floor) {
+                                    state[idx] = 0;
+                                }
+                            }
+                        }
+                        let mut dropped = 0u64;
+                        for (j, (shadow, from, to)) in slice.iter().enumerate() {
+                            if state[j] == 0 {
+                                dropped += 1;
+                                continue;
+                            }
+                            if state[j] == 2 && shadow.nothing_new(*from, *to - *from) {
+                                dropped += 1;
+                                continue;
+                            }
+                            Self::update(shadow, *from, *to);
+                        }
+                        if dropped > 0 {
+                            FLUSHES[2].fetch_add(dropped, Ordering::Relaxed);
+                        }
+                    });
+                } else {
+                    crate::shadow::wide_each(refreshes.len(), move |i| {
+                        let (shadow, from, to) = &refreshes[i];
+                        if (refreshes.len() > FEW || beside) && shadow.nothing_new(*from, *to - *from) {
+                            FLUSHES[2].fetch_add(1, Ordering::Relaxed);
+                            return;
+                        }
+                        Self::update(shadow, *from, *to);
+                    });
+                }
             } else {
                 let jobs: Vec<Box<dyn FnOnce() + Send>> = self
                     .refreshes
