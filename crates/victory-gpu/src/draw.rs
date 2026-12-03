@@ -96,6 +96,17 @@ impl TableGroup {
         Some(&self.entries[self.by_descriptor[i].1])
     }
 
+    /// Same lookup as `entry` when descriptors are visited in increasing order.
+    fn entry_in_order(&self, remaining: &mut &[(u32, usize)], descriptor: u32) -> Option<&UsedResource> {
+        while let Some((&(next, _), rest)) = remaining.split_first()
+            && next < descriptor
+        {
+            *remaining = rest;
+        }
+        let &(next, index) = remaining.first()?;
+        (next == descriptor).then(|| &self.entries[index])
+    }
+
     fn needs_snapshot(&self, heap: &crate::descriptor::Heap, host_count: u32, table: u64) -> bool {
         let index_at = |dword: u32| {
             table
@@ -6925,6 +6936,8 @@ impl State {
         }
         let split = thin_split_on();
         let t_direct = split.then(std::time::Instant::now);
+        let walk_slots = crate::asked_for!("VICTORY_TABLE_SLOT_WALK");
+        let inline_constants = crate::asked_for!("VICTORY_INLINE_CBV_RANGES");
         for &(g, e) in &plan.direct {
             let group = &plan.groups[g];
             if !selected_slot(&fresh, group.slot) {
@@ -7085,7 +7098,7 @@ impl State {
             if let Some(t) = t_dyn {
                 THIN_SPLIT[6].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
             }
-            let mut constants = Vec::new();
+            let mut constants = FreshConstants::new(inline_constants);
             // The title's own slots of this table: what the draw reads of
             // them it brings up to date here, in the dynamic slots.
             let title_first = heap.index(table).filter(|first| first + n <= host.count());
@@ -7093,8 +7106,14 @@ impl State {
             // which may lie over slots shaders pick by index, only the ones
             // the shader names.)
             if let Some(title) = title_first {
-                for k in (0..n).filter(|&k| n <= 64 || group.entry(k).is_some()) {
-                    host.slot_tabled(title + k);
+                if walk_slots && n > 64 {
+                    for &(k, _) in group.by_descriptor.iter().take_while(|&&(k, _)| k < n) {
+                        host.slot_tabled(title + k);
+                    }
+                } else {
+                    for k in (0..n).filter(|&k| n <= 64 || group.entry(k).is_some()) {
+                        host.slot_tabled(title + k);
+                    }
                 }
             }
             let list_views = crate::descriptor::host::list_views();
@@ -7118,8 +7137,12 @@ impl State {
             let t_loop = split.then(std::time::Instant::now);
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays).
+            let mut declarations = group.by_descriptor.as_slice();
             for k in 0..n {
                 let index = first + k;
+                let mut declaration = || {
+                    if walk_slots { group.entry_in_order(&mut declarations, k) } else { group.entry(k) }
+                };
                 // A view this list has made before: its descriptor copied,
                 // and nothing more if nothing changed in the list since.
                 let mut batch_constant: Option<(u64, u32)> = None;
@@ -7129,7 +7152,7 @@ impl State {
                             Some((Some(view_idx), words_scratch[k as usize], listed))
                         }
                         crate::descriptor::host::BatchSlot::Null => {
-                            if group.entry(k).is_some() {
+                            if declaration().is_some() {
                                 once!(slot, "a table entry without a view");
                             }
                             continue;
@@ -7153,8 +7176,8 @@ impl State {
                     None
                 };
                 if let Some((view_idx, words, mut listed)) = listed_hit {
-                    let kind = group
-                        .entry(k)
+                    let used = declaration();
+                    let kind = used
                         .map(|u| u.kind)
                         .or_else(|| selected.binary_search(&k).ok().and(listed.kind));
                     let was = (listed.ready, listed.tabled);
@@ -7182,7 +7205,7 @@ impl State {
                         if let Some(view) = alias_view {
                             let (epoch, steps) = (list.epoch(), list.deferred_steps());
                             TESTED_DEPTH.set((tested.0, false));
-                            group.entry(k).map_or_else(|| readable(list, kind, &view), |u| readable_entry(list, u, &view));
+                            used.map_or_else(|| readable(list, kind, &view), |u| readable_entry(list, u, &view));
                             let depth = TESTED_DEPTH.get().1;
                             TESTED_DEPTH.set((tested.0, tested.1 || depth));
                             LIST_ALIAS[0].fetch_add(1, Ordering::Relaxed);
@@ -7222,7 +7245,7 @@ impl State {
                                     TESTED_DEPTH.set((tested.0, false));
                                     let tr = split.then(std::time::Instant::now);
                                     if let Some(buf) = cached_buf {
-                                        group.entry(k).map_or_else(
+                                        used.map_or_else(
                                             || readable_buffer(list, kind, buf),
                                             |u| readable_entry_buffer(list, u, buf),
                                         );
@@ -7239,7 +7262,7 @@ impl State {
                                             POST_LOOP_SPLIT[7].fetch_add(1, Ordering::Relaxed);
                                         }
                                     } else {
-                                        group.entry(k).map_or_else(
+                                        used.map_or_else(
                                             || readable_with_alias(list, kind, view, known_unaliased),
                                             |u| readable_entry_with_alias(list, u, view, known_unaliased),
                                         );
@@ -7331,7 +7354,7 @@ impl State {
                     continue;
                 }
                 let t_fb = split.then(std::time::Instant::now);
-                let used = group.entry(k);
+                let used = declaration();
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
                         let requested = size;
@@ -8462,11 +8485,47 @@ impl<T, const N: usize> std::ops::DerefMut for Few<T, N> {
     }
 }
 
+type FreshConstant = (usize, usize, u64);
+
+/// The single captured CBV range can stay in the table entry. When there are
+/// several, keep every range and producer serial in descriptor order.
+enum FreshConstants {
+    Empty,
+    One(FreshConstant),
+    Many(Vec<FreshConstant>),
+}
+
+impl FreshConstants {
+    fn new(inline: bool) -> Self {
+        if inline { Self::Empty } else { Self::Many(Vec::new()) }
+    }
+
+    fn push(&mut self, range: FreshConstant) {
+        match self {
+            Self::Empty => *self = Self::One(range),
+            Self::One(first) => *self = Self::Many(vec![*first, range]),
+            Self::Many(ranges) => ranges.push(range),
+        }
+    }
+}
+
+impl std::ops::Deref for FreshConstants {
+    type Target = [FreshConstant];
+
+    fn deref(&self) -> &[FreshConstant] {
+        match self {
+            Self::Empty => &[],
+            Self::One(range) => std::slice::from_ref(range),
+            Self::Many(ranges) => ranges,
+        }
+    }
+}
+
 /// A table made afresh in dynamic slots, in a list ([`State::tables`]).
 struct FreshTable {
     first: u32,
     /// Guest source ranges of aligned, list-local CBV snapshots.
-    constants: Vec<(usize, usize, u64)>,
+    constants: FreshConstants,
     captured: crate::host::ConstantFillPoint,
     /// The list's epoch ([`HostList::epoch`]) at which all its entries that
     /// these readers (a stage's list of what it reads, whether it stores, the
@@ -9015,11 +9074,47 @@ mod tests {
     use super::staging_budget_per_frame;
 
     #[test]
+    fn performance_slot_walk_matches_first_declarations() {
+        use super::*;
+        let view = |offset, kind| UsedResource {
+            root: RootType::Table, slot: 1, table_offset_dwords: offset, kind,
+            lower_bound: 0, stride: 0, dwords: 8, user_data: 0, written: false,
+        };
+        let plan = TablePlan::new(&[
+            view(80, ResourceType::Uav),
+            view(0, ResourceType::Cbv),
+            view(83, ResourceType::Srv),
+            view(1008, ResourceType::Srv),
+        ], &[]);
+        let group = &plan.groups[0];
+        let mut cursor = group.by_descriptor.as_slice();
+        for slot in [0, 1, 9, 10, 10, 11, 125, 126, 127] {
+            let old = group.entry(slot).map(std::ptr::from_ref);
+            let new = group.entry_in_order(&mut cursor, slot).map(std::ptr::from_ref);
+            assert_eq!(old, new, "descriptor {slot}");
+        }
+        assert_eq!(group.entry(10).unwrap().kind, ResourceType::Uav);
+    }
+
+    #[test]
+    fn performance_inline_cbv_keeps_ranges_and_serials() {
+        use super::FreshConstants;
+        let mut old = FreshConstants::new(false);
+        let mut new = FreshConstants::new(true);
+        assert_eq!(&*old, &*new);
+        for range in [(120, 180, 0), (120, 180, 4), (180, 200, 9), (180, 200, 9)] {
+            old.push(range);
+            new.push(range);
+            assert_eq!(&*old, &*new);
+        }
+    }
+
+    #[test]
     fn a_cut_makes_tables_again_only_when_asked() {
         let mut state = super::State::default();
         let table = |first| super::FreshTable {
             first,
-            constants: Vec::new(),
+            constants: super::FreshConstants::new(false),
             captured: crate::host::ConstantFillPoint::default(),
             epoch: 0,
             ready: Vec::new(),

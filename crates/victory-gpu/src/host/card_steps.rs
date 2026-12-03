@@ -336,24 +336,38 @@ fn touched(ranges: &[(usize, usize)], r: (usize, usize)) -> bool {
 /// step that writes what an earlier one reads or writes, or reads what it
 /// writes, is of a higher level. Our list does them level by level.
 fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, usize)>) -> Result<Vec<(usize, u32)>, &'static str> {
-    if submit_fast() || crate::asked_for!("VICTORY_FILL_PLAN") {
-        if let Some(steps) = independent_fills(does) {
+    let allow_placed = crate::asked_for!("VICTORY_CARD_FILL_DISJOINT");
+    if submit_fast() || crate::asked_for!("VICTORY_FILL_PLAN") || allow_placed {
+        if let Some(steps) = independent_fills(does, allow_placed) {
             return Ok(steps);
         }
     }
     plan_dependencies(does, stage, by_order, behind)
 }
 
-/// Without any title-memory writers all selected fills read the original
-/// bytes at level zero. Return to the general planner for hazards and
-/// refusals so their precedence and the placed-copy split stay identical.
-fn independent_fills(does: &[Does]) -> Option<Vec<(usize, u32)>> {
+/// All selected fills can run at level zero when there are no CPU copies
+/// and none of them read what a placed copy writes. Let the general planner
+/// handle overlaps, refusals, and placing the submission split.
+fn independent_fills(does: &[Does], allow_placed: bool) -> Option<Vec<(usize, u32)>> {
     let mut steps = Vec::new();
+    let mut placed = Vec::new();
     for (i, step) in does.iter().enumerate() {
         match step {
             Does::Fill { asked: true, to: true, .. } if steps.len() < MOST => steps.push((i, 0)),
             Does::Fill { asked: false, .. } | Does::Refresh { .. } | Does::Read { asked: false, .. } => {}
+            &Does::Placed { dst, len, .. } if allow_placed => placed.push((dst, dst.checked_add(len)?)),
             _ => return None,
+        }
+    }
+    if !placed.is_empty() {
+        placed.retain(|&(from, to)| from < to);
+        placed.sort_unstable();
+        super::compact_sorted_ranges(&mut placed);
+        for &(i, _) in &steps {
+            let Does::Fill { src, len, .. } = does[i] else { unreachable!("only fills are selected") };
+            if touches(&placed, src, src.checked_add(len)?) {
+                return None;
+            }
         }
     }
     Some(steps)
@@ -1198,6 +1212,34 @@ mod tests {
     /// What is done on the card, as (place, level), in stage 2.
     fn planned(does: &[Does]) -> Vec<(usize, u32)> {
         plan(does, 2, true, &mut None).unwrap()
+    }
+
+    #[test]
+    fn performance_disjoint_placed_fills_match_general_plan() {
+        let placed = Does::Placed { dst: 200, src: 300, len: 10 };
+        let adjoining = Does::Placed { dst: 210, src: 400, len: 10 };
+        for src in 176..225 {
+            for len in [1, 4, 11, 20] {
+                let does = [
+                    fill(src, len, true), placed, fill(800, 16, false), adjoining, fill(500, 16, true),
+                ];
+                let fast = independent_fills(&does, true);
+                if src < 220 && 200 < src + len {
+                    assert!(fast.is_none(), "overlap must use the general plan: {does:?}");
+                } else {
+                    for by_order in [false, true] {
+                        let mut split = None;
+                        assert_eq!(fast, plan_dependencies(&does, 2, by_order, &mut split).ok(), "{does:?}");
+                        assert_eq!(split, None);
+                    }
+                }
+            }
+        }
+        assert!(independent_fills(&[placed], false).is_none());
+        assert!(independent_fills(&[placed, copy(800, 900, 8, false)], true).is_none());
+        assert!(independent_fills(&[placed, Does::Read { from: 8, to: 16, asked: true }], true).is_none());
+        assert!(independent_fills(&[placed, Does::Run], true).is_none());
+        assert!(independent_fills(&vec![fill(0, 16, true); MOST + 1], true).is_none());
     }
 
     /// Only what is asked for is taken, all of it, and a step that stands
