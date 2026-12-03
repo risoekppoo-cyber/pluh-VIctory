@@ -210,6 +210,20 @@ cargo run --locked -p xtask -- policy
 CI runs clippy and the tests on every push to `main` and on pull requests
 ([.github/workflows/ci.yml](.github/workflows/ci.yml)).
 
+## Branches
+
+`main` holds everything that is finished and builds, with each new
+behaviour behind a `VICTORY_*` switch. Unfinished or superseded work is
+kept on `experiments/*` branches so it isn't lost:
+
+| Branch | Contents |
+| --- | --- |
+| `experiments/22-postloop` | Fresh descriptor-table finalisation (`VICTORY_POST_LOOP_FAST`), superseded by the inline CBV ranges on `main` |
+| `experiments/wip-10-coordinator` | Unfinished thin-list root-state, priority and relay-wake work (exp33/34) |
+| `experiments/wip-23-bind` | Unfinished bind-cache fast path (`VICTORY_BIND_CACHE`, `VICTORY_BIND_FAST`) |
+| `experiments/wip-26-sweep-and-close` | Unfinished heap sweep v2 and list reuse (`VICTORY_HEAP_SWEEP_V2`, `VICTORY_LIST_REUSE_FAST`) |
+| `experiments/rejected-round2-24-25` | Submit-thread patches from workers 24/25 plus the round-two micro-optimisations; rejected after GPU device hangs in A/B runs on 3 December |
+
 ## Documentation
 
 - [docs/victory-pluh.md](docs/victory-pluh.md): launcher presets, credits and RTX 5080 measurements

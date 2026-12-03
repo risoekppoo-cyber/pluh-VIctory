@@ -1,0 +1,3 @@
+This file marks the root of the VIctory source tree. The runtime refuses to
+write caches, saves or game-derived output anywhere under it
+(crates/victory-core/src/policy.rs, docs/asset-policy.md).
