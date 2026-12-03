@@ -145,8 +145,18 @@ Both candidates completed with no logged device errors. Per-frame p99 was
 mixed across the pairs. A separate run confirmed Streamline received DLSS
 preset K (ID 11).
 
-The submit refresh, write-watch, recording and scheduling experiments are
-available through the `VICTORY_…` switches documented in the source. The
-submit refresh and watch runs both completed, but one control stopped on
-device removal and the cleanest same-build pair had no overlapping steady
-draw-count range. The launcher leaves those experimental switches off.
+The consolidated runtime (`1ecbe09`) completed the timed hotel run at
+**41.1 median rendered FPS** over nine steady samples. It logged 4,239
+successful DLSS Quality evaluations at 1280×720 to 1920×1080 and no device
+errors. A comparison with the earlier `n-a1` run over 4,486–4,816 draws per
+frame gave 42.3 FPS on the earlier runtime and 41.1 on the consolidated one.
+Competing CPU use was 8.3% and 10.7%, respectively. The median of the 5-second
+frame-time p99 windows moved from 45.8 to 44.5 ms.
+
+A short same-build smoke run enabled `VICTORY_THIN_HEAD_FIRST`,
+`VICTORY_CARD_RECORD_SENDER`, `VICTORY_SUBMIT_REFRESH_FAST`,
+`VICTORY_SUBMIT_WATCH_MERGE`, `VICTORY_SUBMIT_GUARD_RECHECK` and
+`VICTORY_SUBMIT_CARD_RECORD`. Queue and sender counters confirmed both paths
+did work. Both runs completed without device errors. Over the shared draw
+range, median FPS was 38.2 with preset defaults and 37.3 with the bundle,
+with three samples each. The launcher leaves these switches off.
