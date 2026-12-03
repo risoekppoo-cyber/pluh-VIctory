@@ -82,6 +82,167 @@ pub(crate) fn counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
 }
 
+/// (`VICTORY_SHADER_SINGLE_FLIGHT=1`) Lookups that waited for another
+/// thread's translation of the same shader since the start.
+pub(crate) fn flight_waits() -> u64 {
+    single_flight::WAITS.load(Ordering::Relaxed)
+}
+
+/// `VICTORY_SHADER_SINGLE_FLIGHT=1` (default off): one translation in flight
+/// per cache key.
+///
+/// The disk cache publishes an entry only once it is translated, so two
+/// threads that miss on the same program at once both translate it. With
+/// the switch on, the first one translates; the others wait for it and then
+/// look the program up as usual, which finds the entry it published. If the
+/// first one failed without publishing anything (an error that is not
+/// cached, or a write failure), each waiter tries again on its own, as all
+/// would have without the switch.
+mod single_flight {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
+
+    pub(super) static WAITS: AtomicU64 = AtomicU64::new(0);
+
+    pub(super) fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = crate::switch::on("VICTORY_SHADER_SINGLE_FLIGHT");
+            if on {
+                tracing::info!("one translation in flight per shader cache key (VICTORY_SHADER_SINGLE_FLIGHT=1)");
+            }
+            on
+        })
+    }
+
+    #[derive(Default)]
+    struct Flight {
+        landed: Mutex<bool>,
+        cv: Condvar,
+    }
+
+    static FLIGHTS: Mutex<Option<HashMap<[u8; 32], Arc<Flight>>>> = Mutex::new(None);
+
+    fn flights() -> std::sync::MutexGuard<'static, Option<HashMap<[u8; 32], Arc<Flight>>>> {
+        FLIGHTS.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Lands the flight however `run` ends (a panic too), so no waiter is
+    /// left waiting.
+    struct Landing {
+        id: [u8; 32],
+        flight: Arc<Flight>,
+    }
+
+    impl Drop for Landing {
+        fn drop(&mut self) {
+            if let Some(map) = flights().as_mut() {
+                map.remove(&self.id);
+            }
+            *self.flight.landed.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            self.flight.cv.notify_all();
+        }
+    }
+
+    /// `run` for `id`, once any run of it already in flight has landed.
+    pub(super) fn one<T>(id: [u8; 32], run: impl FnOnce() -> T) -> T {
+        let (flight, first) = {
+            let mut held = flights();
+            let map = held.get_or_insert_with(HashMap::new);
+            match map.get(&id) {
+                Some(f) => (f.clone(), false),
+                None => {
+                    let f = Arc::new(Flight::default());
+                    map.insert(id, f.clone());
+                    (f, true)
+                }
+            }
+        };
+        if !first {
+            WAITS.fetch_add(1, Ordering::Relaxed);
+            let mut landed = flight.landed.lock().unwrap_or_else(|e| e.into_inner());
+            while !*landed {
+                landed = flight.cv.wait(landed).unwrap_or_else(|e| e.into_inner());
+            }
+            drop(landed);
+            return run();
+        }
+        let _landing = Landing { id, flight };
+        run()
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::sync::atomic::AtomicUsize;
+
+        /// Eight threads ask for one id at once: one runs while the others
+        /// wait, and each waiter runs after it (finding its result).
+        #[test]
+        fn waiters_run_after_the_first_lands() {
+            let published = Arc::new(AtomicUsize::new(0));
+            let translations = Arc::new(AtomicUsize::new(0));
+            let start = Arc::new(std::sync::Barrier::new(8));
+            let threads: Vec<_> = (0..8)
+                .map(|_| {
+                    let (published, translations, start) = (published.clone(), translations.clone(), start.clone());
+                    std::thread::spawn(move || {
+                        start.wait();
+                        one([7; 32], || {
+                            if published.load(Ordering::SeqCst) == 0 {
+                                translations.fetch_add(1, Ordering::SeqCst);
+                                std::thread::sleep(std::time::Duration::from_millis(50));
+                                published.store(1, Ordering::SeqCst);
+                            }
+                        })
+                    })
+                })
+                .collect();
+            for t in threads {
+                t.join().unwrap();
+            }
+            assert_eq!(translations.load(Ordering::SeqCst), 1, "translated once");
+            assert!(flights().as_ref().is_none_or(|m| !m.contains_key(&[7; 32])), "landed");
+        }
+
+        /// A first run that publishes nothing leaves each waiter to try on
+        /// its own; other ids never wait on it.
+        #[test]
+        fn a_failed_flight_lets_the_waiters_try() {
+            let tries = Arc::new(AtomicUsize::new(0));
+            let start = Arc::new(std::sync::Barrier::new(4));
+            let threads: Vec<_> = (0..4)
+                .map(|_| {
+                    let (tries, start) = (tries.clone(), start.clone());
+                    std::thread::spawn(move || {
+                        start.wait();
+                        one([9; 32], || {
+                            tries.fetch_add(1, Ordering::SeqCst);
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                            Err::<(), _>("not cached")
+                        })
+                    })
+                })
+                .collect();
+            let other = one([10; 32], || 5);
+            assert_eq!(other, 5);
+            for t in threads {
+                assert!(t.join().unwrap().is_err());
+            }
+            assert_eq!(tries.load(Ordering::SeqCst), 4, "every caller tried");
+        }
+
+        /// A panicking first run still lands its flight.
+        #[test]
+        fn a_panic_lands_the_flight() {
+            let r = std::panic::catch_unwind(|| one([11; 32], || panic!("translator")));
+            assert!(r.is_err());
+            assert_eq!(one([11; 32], || 3), 3);
+        }
+    }
+}
+
 /// Appends `name` and its optional value to `bytes`, distinguishing an unset
 /// switch from one set to an empty string (`VICTORY_STRICT_JOINS=""`).
 fn append_switch(bytes: &mut Vec<u8>, name: &str, value: Option<&std::ffi::OsStr>) {
@@ -255,7 +416,12 @@ fn host_shader_with_hit(container: &[u8]) -> Result<(HostShader, bool), String> 
                 base
             };
             let key = probe_cache_key(key, hash16, empty_probes_enabled());
-            cached_with_hit(cache, &key, container, translate)
+            if single_flight::on() {
+                let id = *blake3::hash(&[&key[..], hash.as_bytes()].concat()).as_bytes();
+                single_flight::one(id, || cached_with_hit(cache, &key, container, &translate))
+            } else {
+                cached_with_hit(cache, &key, container, translate)
+            }
         }
         None => translate(container)
             .map(|shader| (shader, false))

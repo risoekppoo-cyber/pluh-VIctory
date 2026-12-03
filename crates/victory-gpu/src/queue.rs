@@ -1078,7 +1078,8 @@ extern "system" fn present(
         #[cfg(windows)]
         if frame >= 256 {
             let (hits, misses) = crate::shader_cache::counts();
-            tracing::info!(hits, misses, "shaders from the cache and translated so far");
+            let flight_waits = crate::shader_cache::flight_waits();
+            tracing::info!(hits, misses, flight_waits, "shaders from the cache and translated so far (flight_waits: lookups that waited for another thread's translation, VICTORY_SHADER_SINGLE_FLIGHT=1)");
             // `VICTORY_EARLY_DEPTH`: what became of the console's early depth
             // test in the pixel programs translated so far.
             let [given, off, exports] = victory_shader::emit::early_depth_counts();
