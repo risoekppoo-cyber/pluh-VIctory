@@ -166,7 +166,8 @@ fn the_frozen_inputs_are_what_the_copies_said_read_once() {
     // Past the dirty list: nothing.
     assert!(frozen.meta(3).is_none());
     assert_eq!(frozen.hash_size(3), 0);
-    assert!(frozen.zero_sources().is_empty());
+    let zero_sources = frozen.zero_sources();
+    assert!(zero_sources.last.is_none() && zero_sources.earlier.is_empty());
 }
 
 #[test]

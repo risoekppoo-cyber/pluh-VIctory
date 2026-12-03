@@ -127,3 +127,25 @@ this cross-family view. This pair now also requires enhanced-barrier support.
 Where the feature check fails, the existing alias copy transfers the packed
 texels into an RGB9E5 texture. `VICTORY_ALIAS_CAST` still defaults to on. The
 earlier tearing-off and DLSS-off trials both lost the device at startup.
+
+## Opening sequence on RTX 5080 at 1080p
+
+Moving Lucia at the first playable moment reproduced device removal on the
+original Extreme preset. DRED reported a freed resource and a command list
+stopped at `CopyBufferRegion`, including a run with frame generation off.
+The card synchronization list held only its last zero-fill source, even
+though earlier sources could be replaced in the cache or allocated separately.
+`VICTORY_KEEP_CARD_ZERO_SOURCES=1` keeps each distinct source until the GPU
+finishes the list. The revised build passed the first movement and reached the
+prison corridor on this machine.
+
+The reflection and decal shader recovery reduced wave64 translation refusals
+from six to one. The waitress's arms rendered correctly in the diner capture.
+The older diagnostic run still showed a stretched sleeve and corrupted skin
+and clothing before frame generation, so the reflection changes alone were
+insufficient. The tuned run with ordinary command lists and asynchronous
+submission showed clean sleeves, guard materials, and corridor wall decals.
+Keeping thin lists and restoring write-combined readbacks still produced
+stretched geometry at the guard's doorway. Extreme uses ordinary command
+lists with asynchronous submission, which kept 2× DLSS Frame Generation
+active during the corridor run.

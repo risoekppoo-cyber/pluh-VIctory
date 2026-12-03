@@ -178,7 +178,8 @@ internal sealed class Launcher : Form
         string exe = Path.GetFullPath(game.Text.Trim().Trim('"'));
         if (!File.Exists(exe) || !String.Equals(Path.GetExtension(exe), ".exe", StringComparison.OrdinalIgnoreCase))
             throw new IOException("Choose the game executable first.");
-        bool fidelity = profile.Text == FidelityPreset;
+        bool extreme = profile.SelectedIndex == 4;
+        bool fidelityTuning = extreme || profile.Text == FidelityPreset;
         string runtime = Path.Combine(Root, "victory-pluh-runtime.exe");
         if (!File.Exists(runtime)) throw new IOException("Extract the launcher and runtime into the same folder.");
         string folder = sdk.Text.Trim().Trim('"');
@@ -187,17 +188,17 @@ internal sealed class Launcher : Form
             throw new IOException("Select the x64 Streamline folder, or clear the field for the game's own upscaler.");
         if (frames.SelectedIndex > 0 && (!useDlss || !new[] { "sl.dlss_g.dll", "nvngx_dlssg.dll", "sl.reflex.dll", "sl.pcl.dll" }.All(f => File.Exists(Path.Combine(folder, f)))))
             throw new IOException("Frame generation needs the DLSS-G and Reflex files in the Streamline folder.");
-        bool extreme = profile.SelectedIndex == 4;
-        bool tuned = profile.SelectedIndex == 3 || extreme;
         string mode = useDlss ? new[] { "performance", "balanced", "quality", "performance", "performance", "quality" }[profile.SelectedIndex] : "off";
+        // The Extreme profile uses ordinary command lists to keep character and wall materials
+        // intact in the prison sequence. Async submission keeps DLSS Frame Generation active.
         string args = "play \"" + exe + "\" --rtx5080 --ignore-saved-settings --fg-type dlss --dlss " + mode
             + (profile.SelectedIndex == 2 ? "" : " --series-s") + " --fps " + (cap.SelectedIndex == 0 ? "1000" : cap.Text)
             + (frames.SelectedIndex == 0 ? "" : " --framegen " + (frames.SelectedIndex == 1 ? "2" : "3"))
-            + " --set VICTORY_RELAY_COPY=" + (fidelity ? "1" : "0")
+            + " --set VICTORY_RELAY_COPY=" + (fidelityTuning ? "1" : "0")
             + " --set VICTORY_STREAMLINE_PRESENT=1 --set VICTORY_BUILD_NAME=VIctory-Pluh --set VICTORY_PLUH_WATER_LAYOUT=1 --set VICTORY_PLUH_READBACK=" + (batch.Checked ? "1" : "0")
-            + (tuned ? " --set VICTORY_WINDOWS_BAR_MB=768 --set VICTORY_FRONT_FAST=1" : "")
-            + (extreme ? " --set VICTORY_PLUH_COMPARE_BATCH=1 --set VICTORY_PLUH_TERRAIN_VIEWS=1" : "")
-            + (fidelity ? String.Concat(FidelitySwitches.Select(value => " --set VICTORY_" + value)) : "")
+            + (profile.SelectedIndex == 3 ? " --set VICTORY_WINDOWS_BAR_MB=768 --set VICTORY_FRONT_FAST=1" : "")
+            + (extreme ? " --set VICTORY_PLUH_TERRAIN_VIEWS=1 --set VICTORY_THIN=0 --set VICTORY_ASYNC_SUBMIT=1" : "")
+            + (fidelityTuning ? String.Concat(FidelitySwitches.Select(value => " --set VICTORY_" + value)) : "")
             + (preload.Checked ? " --preload" : "");
         SaveSettings();
         var start = new ProcessStartInfo(runtime, args) { WorkingDirectory = Root, UseShellExecute = false, CreateNoWindow = !preload.Checked };

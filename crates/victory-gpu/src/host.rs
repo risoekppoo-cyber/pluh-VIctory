@@ -1590,6 +1590,26 @@ mod tests {
     }
 
     #[test]
+    fn card_sync_keeps_distinct_zero_sources_until_the_plan_drops() {
+        use super::*;
+        let Some(host) = host() else {
+            assert!(std::env::var_os("VICTORY_TEST_NEED_HOST").is_none());
+            return;
+        };
+        // These sizes go past the texture cache so it can't keep either alive.
+        let first = host.texture_zero_source((4 << 20) + 1).unwrap();
+        let second = host.texture_zero_source((4 << 20) + 2).unwrap();
+        let (first_ptr, second_ptr) = (first.as_raw(), second.as_raw());
+        let mut kept = CardZeroSources::default();
+        kept.remember(first.clone(), true);
+        kept.remember(second, true);
+        kept.remember(first, true);
+        assert_eq!(kept.last.as_ref().unwrap().as_raw(), second_ptr);
+        assert_eq!(kept.earlier.len(), 1);
+        assert_eq!(kept.earlier[0].as_raw(), first_ptr);
+    }
+
+    #[test]
     fn sparse_texture_reads_skip_reserved_spans_and_recover_partial_reads() {
         use windows_sys::Win32::System::Memory::{
             MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree,
@@ -4384,6 +4404,37 @@ fn card_zero_plan(host: &Host, shadow: &crate::shadow::Shadow, ranges: &[(usize,
     Some((gaps, zeros))
 }
 
+/// The sync list references every zero source until its submission retires.
+/// Typically one cached buffer serves all clears, with no heap allocation here.
+#[derive(Default)]
+struct CardZeroSources {
+    last: Option<ID3D12Resource>,
+    earlier: Vec<ID3D12Resource>,
+}
+
+impl CardZeroSources {
+    fn remember(&mut self, source: ID3D12Resource, keep_earlier: bool) {
+        if !keep_earlier {
+            self.last = Some(source);
+            return;
+        }
+        let ptr = source.as_raw();
+        if self.last.as_ref().is_some_and(|last| last.as_raw() == ptr)
+            || self.earlier.iter().any(|old| old.as_raw() == ptr)
+        {
+            return;
+        }
+        if let Some(last) = self.last.replace(source) {
+            self.earlier.push(last);
+        }
+    }
+}
+
+/// Keep prior sources if a clear used an uncached allocation or grew the cache.
+fn keep_card_zero_sources() -> bool {
+    crate::asked_for!("VICTORY_KEEP_CARD_ZERO_SOURCES")
+}
+
 /// [`SyncInputs`] read from the copies while the list is recorded.
 struct LiveSync<'a> {
     host: &'a Host,
@@ -4423,9 +4474,10 @@ unsafe fn record_card_sync(
     own: Option<send::Sends<'_>>,
     join_sync: bool,
     inputs: &impl SyncInputs,
-) -> windows::core::Result<(ID3D12CommandList, Option<ID3D12Resource>)> {
+) -> windows::core::Result<(ID3D12CommandList, CardZeroSources)> {
     use std::sync::Arc;
-    let mut kz: Option<ID3D12Resource> = None;
+    let mut zero_sources = CardZeroSources::default();
+    let keep_earlier = keep_card_zero_sources();
     // SAFETY: the caller's.
     let cmd = unsafe {
         allocator.Reset()?;
@@ -4443,7 +4495,7 @@ unsafe fn record_card_sync(
             for &(a, b) in &gaps {
                 list.CopyBufferRegion(&shadow.buffer, a as u64, &zeros, 0, (b - a) as u64);
             }
-            kz = Some(zeros);
+            zero_sources.remember(zeros, keep_earlier);
             zeroed.push(shadow.buffer.as_raw());
         }
         let hashed = |i: usize| inputs.meta(i).is_some_and(|(before, _)| before.is_some());
@@ -4577,7 +4629,7 @@ unsafe fn record_card_sync(
         list.Close()?;
         list.cast()?
     };
-    Ok((cmd, kz))
+    Ok((cmd, zero_sources))
 }
 
 /// What the compare of a range reads of its copy: `Shadow::card_meta` and
@@ -4691,9 +4743,13 @@ impl FrozenInputs {
         }
     }
 
-    /// Every source of zeros, in order.
-    fn zero_sources(&self) -> Vec<ID3D12Resource> {
-        self.zeros.iter().flatten().map(|(_, zeros)| zeros.clone()).collect()
+    /// Keep the distinct sources that the sender's list may copy from.
+    fn zero_sources(&self) -> CardZeroSources {
+        let mut sources = CardZeroSources::default();
+        for (_, zeros) in self.zeros.iter().flatten() {
+            sources.remember(zeros.clone(), true);
+        }
+        sources
     }
 }
 
@@ -4886,9 +4942,6 @@ struct CardPlan {
     /// (`VICTORY_CARD_RECORD_SENDER=1`) The lists the sender records, until
     /// `Host::submit` gives them to it.
     frozen: Option<FrozenCard>,
-    /// (`VICTORY_CARD_RECORD_SENDER=1`) Every source of zeros the sync copies
-    /// from, kept as `_zeros` is.
-    _zeros_more: Vec<ID3D12Resource>,
     ranges: Vec<CardRange>,
     /// (`VICTORY_SYNC_JOIN=1`) `card_sync` list prepended to the submission's
     /// `ExecuteCommandLists` instead of submitted separately.
@@ -4908,8 +4961,8 @@ struct CardPlan {
     looks: Option<upcheck::Looks>,
     /// With [`send`]: the memory its sends come from.
     sends: Option<send::Memory>,
-    /// Shared zero source kept alive when clearing reused pooled card buffers.
-    _zeros: Option<ID3D12Resource>,
+    /// Zero sources kept alive while the GPU clears reused pooled card buffers.
+    _zeros: CardZeroSources,
     /// (`VICTORY_GPU_PHASE_TIME=1`) `(ring_slot, has_sync, has_check)`.
     phase_slot: Option<(u32, bool, bool)>,
     #[cfg(feature = "diagnostics")]
@@ -7786,7 +7839,7 @@ impl Host {
         }
         let mut used: Vec<(bool, Prelude)> = Vec::new();
         let mut looks = None;
-        let mut keep_zeros: Option<ID3D12Resource> = None;
+        let mut keep_zeros = CardZeroSources::default();
         // Phase 2 (R26): ensure any declared shader-write ranges on sparse windows
         // have their unmapped 64 KiB tiles committed + added to `dirty` (and noted
         // in `Card::sent` under `relay`), then filter for committed CPU pages before
@@ -8020,8 +8073,8 @@ impl Host {
             let pre_out: std::sync::Arc<Vec<CellBox<Option<ID3D12CommandList>>>> = std::sync::Arc::new(
                 (0..n_preludes).map(|_| CellBox(std::cell::UnsafeCell::new(None))).collect(),
             );
-            let sync_out: std::sync::Arc<CellBox<(Option<windows::core::Result<ID3D12CommandList>>, Option<ID3D12Resource>)>> =
-                std::sync::Arc::new(CellBox(std::cell::UnsafeCell::new((None, None))));
+            let sync_out: std::sync::Arc<CellBox<Option<windows::core::Result<(ID3D12CommandList, CardZeroSources)>>>> =
+                std::sync::Arc::new(CellBox(std::cell::UnsafeCell::new(None)));
             let check_out: std::sync::Arc<CellBox<Option<windows::core::Result<ID3D12CommandList>>>> =
                 std::sync::Arc::new(CellBox(std::cell::UnsafeCell::new(None)));
 
@@ -8069,11 +8122,7 @@ impl Host {
                             &LiveSync { host: this, dirty },
                         )
                     };
-                    let (recorded, kz) = match recorded {
-                        Ok((cmd, kz)) => (Ok(cmd), kz),
-                        Err(e) => (Err(e), None),
-                    };
-                    unsafe { *sync_out_w.0.get() = (Some(recorded), kz) };
+                    unsafe { *sync_out_w.0.get() = Some(recorded) };
                     if let Some(t) = t_s {
                         CARD_SUB_SPLIT[2].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
                     }
@@ -8122,10 +8171,10 @@ impl Host {
             }
             if let Some(sync) = sync_list {
                 // SAFETY: `wide_each` joined all workers.
-                let (res, kz) = unsafe { (*sync_out.0.get()).0.take().zip(Some((*sync_out.0.get()).1.take())) }.unwrap();
-                keep_zeros = kz;
+                let res = unsafe { (*sync_out.0.get()).take() }.unwrap();
                 match res {
-                    Ok(cmd) => {
+                    Ok((cmd, sources)) => {
+                        keep_zeros = sources;
                         if join_sync {
                             joined_sync = Some(cmd);
                         } else {
@@ -8144,7 +8193,6 @@ impl Host {
             let (sends, layout) = card_sends(own, staged.is_some());
             let mut plan = CardPlan {
                 frozen: None,
-                _zeros_more: Vec::new(),
                 ranges: check_ranges,
                 sync: joined_sync,
                 check: None,
@@ -8205,6 +8253,7 @@ impl Host {
                     let mut sent = Vec::new();
                     let mut transitioned = Vec::new();
                     let mut zeroed: Vec<*mut std::ffi::c_void> = Vec::new();
+                    let keep_earlier = keep_card_zero_sources();
                     for (shadow, ranges) in &dirty {
                         if !shadow.card_take_needs_zero() {
                             continue;
@@ -8221,7 +8270,7 @@ impl Host {
                             for &(a, b) in &gaps {
                                 list.CopyBufferRegion(&shadow.buffer, a as u64, &zeros, 0, (b - a) as u64);
                             }
-                            keep_zeros = Some(zeros);
+                            keep_zeros.remember(zeros, keep_earlier);
                             zeroed.push(shadow.buffer.as_raw());
                         }
                     }
@@ -8398,7 +8447,6 @@ impl Host {
         let (sends, layout) = card_sends(own, staged.is_some());
         let mut plan = CardPlan {
             frozen: None,
-            _zeros_more: Vec::new(),
             ranges: check_ranges,
             sync: joined_sync,
             check: None,
@@ -8532,9 +8580,7 @@ impl Host {
             checks,
             check_metas,
         } = staged;
-        let sources = inputs.zero_sources();
-        plan._zeros = sources.last().cloned();
-        plan._zeros_more = sources;
+        plan._zeros = inputs.zero_sources();
         let sync = if has_sync {
             let Some(pair) = work.sync.pop().or_else(|| self.make_prelude()) else {
                 fail(format_args!("no host list to bring host copies in the card's memory up to date"));
@@ -15435,6 +15481,7 @@ impl Host {
         let make = |size: u64| {
             let len = usize::try_from(size).ok().filter(|&n| n <= isize::MAX as usize && n != 0)?;
             let (buffer, ptr) = self.upload_buffer(size)?;
+            name(&buffer, || format!("zero upload buffer ({size} bytes)"));
             // SAFETY: the newly mapped buffer holds len bytes and has no readers yet.
             unsafe {
                 std::ptr::write_bytes(ptr, 0, len);

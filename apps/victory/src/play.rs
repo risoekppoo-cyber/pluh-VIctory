@@ -163,6 +163,7 @@ const RESOLUTIONS: [&str; 1] = ["4k"];
 const RETIRED_RESOLUTIONS: [&str; 3] = ["1080", "1440", "1080to1440"];
 const DLSS_MODES: [&str; 5] = ["off", "dlaa", "quality", "balanced", "performance"];
 const RTX5080_SETTINGS: &[(&str, &str)] = &[
+    ("VICTORY_KEEP_CARD_ZERO_SOURCES", "1"),
     ("VICTORY_LIGHT_ATLAS_LOCAL", "1"),
     ("VICTORY_TEXTURE_CHANGE_CHECK", "1"),
     ("VICTORY_WARM_SCRATCH", "1"),
