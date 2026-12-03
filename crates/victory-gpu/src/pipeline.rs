@@ -1479,6 +1479,159 @@ pub(crate) extern "system" fn create_precompiled_compute(
     E_NOTIMPL
 }
 
+/// Whether a graphics description whose 13-word prefix pairs no geometry
+/// stage may be completed from the producer's extended record layout.
+/// Default off: a caller that supplies only the short prefix keeps its
+/// refusal.
+#[cfg(windows)]
+fn recover_geometry_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_NATIVE_GRAPHICS_RECOVER_GEOMETRY").is_some_and(|v| v == "1")
+    })
+}
+
+/// Whether a refused graphics description logs the producer's extended words
+/// and the stage each record resolves to. Default off: no behaviour change.
+#[cfg(windows)]
+fn record_scan_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NATIVE_GRAPHICS_RECORD_SCAN").is_some_and(|v| v == "1"))
+}
+
+/// Whether `w` holds all its stages in the short prefix and none of them is a
+/// geometry stage. `false` when a record is present but its stage cannot be
+/// established: the short read must not guess past an unresolved record.
+#[cfg(windows)]
+fn prefix_without_geometry(
+    w: &[u64],
+    resolve: &impl Fn(&[u64], usize, &[&str]) -> Option<(&'static str, blake3::Hash)>,
+) -> bool {
+    for (i, record) in w[5..].chunks_exact(4).enumerate() {
+        if record.iter().all(|&word| word == 0) {
+            continue;
+        }
+        match resolve(w, 5 + 4 * i, &["Vs", "Ms", "Ps"]) {
+            Some(("Ps", _)) => continue,
+            Some(_) | None => return false,
+        }
+    }
+    true
+}
+
+/// The geometry record of the producer's extended layout: record 0 is empty
+/// or the pixel record the short read resolved, records 1-4 and 6 are empty,
+/// and record 5 is a complete extended record whose code the precompiled
+/// index resolves to a vertex or mesh stage. Anything else stays refused.
+#[cfg(windows)]
+fn producer_geometry(
+    short: &[u64; 13],
+    full: &[u64; 33],
+    resolve: impl Fn(&[u64], usize, &[&str]) -> Option<(&'static str, blake3::Hash)>,
+) -> bool {
+    if full[..13] != short[..] {
+        return false;
+    }
+    for at in [9, 13, 17, 21, 29] {
+        if full[at..at + 4].iter().any(|&word| word != 0) {
+            return false;
+        }
+    }
+    match resolve(full, 5, &["Ps"]) {
+        Some(("Ps", pixel)) => match resolve(short, 5, &["Ps"]) {
+            Some(("Ps", short)) if short == pixel => {}
+            _ => return false,
+        },
+        None if full[5..9].iter().all(|&word| word == 0) => {}
+        _ => return false,
+    }
+    let (address, size, map, map_size) = (full[25], full[26], full[27], full[28]);
+    if address < 0x10000
+        || !(crate::precompiled::HEAD as u64..=8 << 20).contains(&size)
+        || map < 0x10000
+        || !(4..=8 << 20).contains(&map_size)
+    {
+        return false;
+    }
+    let mut marker = [0u8; 4];
+    if !crate::host::read_into(map as *const u8, &mut marker) {
+        return false;
+    }
+    matches!(resolve(full, 25, &["Vs", "Ms"]), Some(("Vs" | "Ms", _)))
+}
+
+/// The description words a 0x1c8 call should hand native_graphics: the
+/// 33-word producer layout when the prefix pairs no geometry and the extended
+/// record completes it with a vertex or mesh program, else the unchanged
+/// 13-word read. `allow` is the default-off switch.
+#[cfg(windows)]
+fn recovered_graphics(
+    short: &[u64; 13],
+    full: [u64; 33],
+    allow: bool,
+    resolve: impl Fn(&[u64], usize, &[&str]) -> Option<(&'static str, blake3::Hash)>,
+) -> Option<[u64; 33]> {
+    (allow && prefix_without_geometry(short, &resolve) && producer_geometry(short, &full, resolve))
+        .then_some(full)
+}
+
+/// The producer's seven fixed records with the stage each code resolves to.
+#[cfg(windows)]
+fn record_summary(
+    full: &[u64; 33],
+    resolve: impl Fn(&[u64], usize, &[&str]) -> Option<(&'static str, blake3::Hash)>,
+) -> String {
+    let mut out = String::new();
+    for (i, record) in full[5..].chunks_exact(4).enumerate() {
+        if record.iter().all(|&word| word == 0) {
+            continue;
+        }
+        let at = 5 + 4 * i;
+        if !out.is_empty() {
+            out.push_str(", ");
+        }
+        match resolve(full, at, &["Vs", "Ms", "Ps"]) {
+            Some((stage, hash)) => out.push_str(&format!("{i}:{at}:{stage}:{}", &hash.to_hex()[..16])),
+            None => out.push_str(&format!("{i}:{at}:unresolved")),
+        }
+    }
+    if out.is_empty() {
+        out.push_str("none");
+    }
+    out
+}
+
+/// Log the extended words of a description whose short prefix has no
+/// geometry: the one capture that tells an omitted stage from an unread
+/// producer record. Bounded to eight samples, no behaviour change.
+#[cfg(windows)]
+fn log_record_scan(
+    short: &[u64; 13],
+    full: Option<&[u64; 33]>,
+    resolve: &impl Fn(&[u64], usize, &[&str]) -> Option<(&'static str, blake3::Hash)>,
+) {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static SAMPLES: AtomicU32 = AtomicU32::new(0);
+    let sample = SAMPLES.fetch_add(1, Ordering::Relaxed) + 1;
+    if sample > 8 {
+        return;
+    }
+    match full {
+        Some(full) => tracing::warn!(
+            sample,
+            short = ?short,
+            extended = ?full,
+            records = %record_summary(full, resolve),
+            "a graphics description pairs no geometry in its short prefix: the producer's extended words (VICTORY_NATIVE_GRAPHICS_RECORD_SCAN)"
+        ),
+        None => tracing::warn!(
+            sample,
+            short = ?short,
+            "a graphics description pairs no geometry in its short prefix: its extended words are unreadable (VICTORY_NATIVE_GRAPHICS_RECORD_SCAN)"
+        ),
+    }
+}
+
 /// Device method 0x1c8: a graphics pipeline from precompiled console code,
 /// `(desc, iid, out)`. Words 1/2 are the register block, 3/4 the input layout
 /// block, followed by (code, length, map, length) records. The short layout
@@ -1515,6 +1668,28 @@ pub(crate) extern "system" fn create_precompiled_graphics(
             missed(0x1c8, "description unreadable");
             return E_INVALIDARG;
         };
+        let recover = recover_geometry_on();
+        let scan = record_scan_on();
+        if (recover || scan) && prefix_without_geometry(&w, &precompiled) {
+            let full = words::<33>(desc);
+            if scan {
+                log_record_scan(&w, full.as_ref(), &precompiled);
+            }
+            if let Some(recovered) = full.and_then(|full| recovered_graphics(&w, full, recover, precompiled)) {
+                use std::sync::atomic::{AtomicU32, Ordering};
+                static RECOVERED: AtomicU32 = AtomicU32::new(0);
+                let calls = RECOVERED.fetch_add(1, Ordering::Relaxed) + 1;
+                if calls <= 4 || calls.is_power_of_two() {
+                    tracing::warn!(
+                        calls,
+                        prefix = ?w,
+                        geometry = ?recovered[25..29],
+                        "a graphics description paired no geometry in its short prefix; its producer's extended record was used (VICTORY_NATIVE_GRAPHICS_RECOVER_GEOMETRY)"
+                    );
+                }
+                return native_graphics(&recovered, iid, out, precompiled);
+            }
+        }
         native_graphics(&w, iid, out, precompiled)
     }
     #[cfg(not(windows))]
@@ -2154,5 +2329,182 @@ mod tests {
         assert_eq!(typed_target(90, false), 87);
         assert_eq!(typed_target(91, false), 91);
         assert_eq!(typed_target(92, false), 88);
+    }
+}
+
+
+#[cfg(all(test, windows))]
+mod recover_tests {
+    use super::*;
+    use crate::object::S_OK;
+
+    fn shaders(p: This) -> Vec<(&'static str, Vec<u8>)> {
+        pipeline(p)
+            .shaders
+            .iter()
+            .map(|s| (s.stage, s.container.clone()))
+            .collect()
+    }
+
+    static VS: &[u8] = b"native-recover-test-vertex-container";
+    static PS: &[u8] = b"native-recover-test-pixel-container";
+    static MS: &[u8] = b"native-recover-test-mesh-container";
+
+    fn resolve(words: &[u64], at: usize, allowed: &[&str]) -> Option<(&'static str, blake3::Hash)> {
+        let (stage, bytes) = if words[at] == VS.as_ptr() as u64 {
+            ("Vs", VS)
+        } else if words[at] == PS.as_ptr() as u64 {
+            ("Ps", PS)
+        } else if words[at] == MS.as_ptr() as u64 {
+            ("Ms", MS)
+        } else {
+            return None;
+        };
+        allowed.contains(&stage).then(|| (stage, blake3::hash(bytes)))
+    }
+
+    /// The pixel-first short prefix every startup refusal shows.
+    fn base() -> [u64; 33] {
+        static REGS: [u8; 0x1e8] = [0; 0x1e8];
+        static INFO: [u8; 0x50] = [0; 0x50];
+        let mut desc = [0u64; 33];
+        desc[1..7].copy_from_slice(&[
+            REGS.as_ptr() as u64,
+            REGS.len() as u64,
+            INFO.as_ptr() as u64,
+            INFO.len() as u64,
+            PS.as_ptr() as u64,
+            PS.len() as u64,
+        ]);
+        desc
+    }
+
+    fn with_geometry(mut desc: [u64; 33], code: &'static [u8]) -> [u64; 33] {
+        static MAP: [u32; 3] = [0; 3];
+        desc[25..29].copy_from_slice(&[
+            code.as_ptr() as u64,
+            code.len() as u64,
+            MAP.as_ptr() as u64,
+            std::mem::size_of_val(&MAP) as u64,
+        ]);
+        desc
+    }
+
+    #[test]
+    fn short_graphics_prefix_recovers_the_producers_geometry_record() {
+        let _keep = (shader("vertex", VS), shader("pixel", PS), shader("mesh", MS));
+        let desc = with_geometry(base(), MS);
+        let short: &[u64; 13] = desc[..13].try_into().unwrap();
+        assert!(prefix_without_geometry(short, &resolve));
+        assert!(producer_geometry(short, &desc, resolve));
+        let summary = record_summary(&desc, resolve);
+        assert!(summary.contains("0:5:Ps:"), "{summary}");
+        assert!(summary.contains("5:25:Ms:"), "{summary}");
+        // Off by default: the short refusal stays.
+        assert_eq!(recovered_graphics(short, desc, false, resolve), None);
+        let recovered = recovered_graphics(short, desc, true, resolve).expect("recovered record");
+        let mut p = std::ptr::null();
+        assert_eq!(native_graphics(&recovered, &PIPELINE_IIDS[0], &mut p, resolve), S_OK);
+        assert_eq!(shaders(p), [("mesh", MS.to_vec()), ("pixel", PS.to_vec())]);
+    }
+
+    #[test]
+    fn a_short_graphics_prefix_with_its_own_geometry_keeps_the_short_read() {
+        let _keep = (shader("vertex", VS), shader("pixel", PS), shader("mesh", MS));
+        static REGS: [u8; 0x1e8] = [0; 0x1e8];
+        static INFO: [u8; 0x50] = [0; 0x50];
+        let mut short = [0u64; 13];
+        short[1..7].copy_from_slice(&[
+            REGS.as_ptr() as u64,
+            REGS.len() as u64,
+            INFO.as_ptr() as u64,
+            INFO.len() as u64,
+            VS.as_ptr() as u64,
+            VS.len() as u64,
+        ]);
+        short[9..13].copy_from_slice(&[PS.as_ptr() as u64, PS.len() as u64, 0, 0]);
+        assert!(!prefix_without_geometry(&short, &resolve));
+        // A complete short pair must win even when extended words carry a
+        // geometry record.
+        let mut full = [0u64; 33];
+        full[..5].copy_from_slice(&short[..5]);
+        full[5..9].copy_from_slice(&[VS.as_ptr() as u64, VS.len() as u64, 0, 0]);
+        full[9..13].copy_from_slice(&[PS.as_ptr() as u64, PS.len() as u64, 0, 0]);
+        let full = with_geometry(full, MS);
+        assert_eq!(recovered_graphics(&short, full, true, resolve), None);
+        let mut p = std::ptr::null();
+        assert_eq!(native_graphics(&short, &PIPELINE_IIDS[0], &mut p, resolve), S_OK);
+        assert_eq!(shaders(p), [("vertex", VS.to_vec()), ("pixel", PS.to_vec())]);
+    }
+
+    #[test]
+    fn malformed_extended_records_keep_the_graphics_refusal() {
+        let _keep = (shader("pixel", PS), shader("mesh", MS));
+        let desc = with_geometry(base(), MS);
+        let short: &[u64; 13] = desc[..13].try_into().unwrap();
+        // No map on the geometry record: the extended validation refuses.
+        let mut missing_map = desc;
+        missing_map[27] = 0;
+        missing_map[28] = 0;
+        assert!(!producer_geometry(short, &missing_map, resolve));
+        let mut p = std::ptr::null();
+        assert_eq!(native_graphics(&missing_map, &PIPELINE_IIDS[0], &mut p, resolve), E_NOTIMPL);
+        assert!(p.is_null());
+        // A stage in a slot the producer never writes.
+        let mut stray = desc;
+        stray[17..21].copy_from_slice(&[
+            MS.as_ptr() as u64,
+            MS.len() as u64,
+            missing_map[27],
+            missing_map[28],
+        ]);
+        assert!(!producer_geometry(short, &stray, resolve));
+        // An unresolved nonzero record in the short prefix: the trigger must
+        // not read past what the short call could not establish.
+        let mut bad = *short;
+        bad[5] = 0x1234_5678;
+        assert!(!prefix_without_geometry(&bad, &resolve));
+        assert!(!producer_geometry(&bad, &desc, resolve));
+    }
+
+    #[test]
+    fn ambiguous_extended_records_keep_the_graphics_refusal() {
+        let _keep = (shader("pixel", PS), shader("mesh", MS));
+        let desc = with_geometry(base(), MS);
+        // Two pixel records: the extended record 1 must not paper over the
+        // duplicate the short path refuses.
+        let mut duplicate = desc;
+        duplicate[9..13].copy_from_slice(&[PS.as_ptr() as u64, PS.len() as u64, 0, 0]);
+        let short: &[u64; 13] = duplicate[..13].try_into().unwrap();
+        assert!(prefix_without_geometry(short, &resolve));
+        assert!(!producer_geometry(short, &duplicate, resolve));
+        let mut p = std::ptr::null();
+        assert_eq!(native_graphics(short, &PIPELINE_IIDS[0], &mut p, resolve), E_NOTIMPL);
+        assert!(p.is_null());
+        // Record 5 resolving to a pixel stage cannot complete a geometryless
+        // prefix.
+        let short: &[u64; 13] = desc[..13].try_into().unwrap();
+        let mut pixel = desc;
+        pixel[25..27].copy_from_slice(&[PS.as_ptr() as u64, PS.len() as u64]);
+        assert!(!producer_geometry(short, &pixel, resolve));
+    }
+
+    #[test]
+    fn geometryless_short_prefix_recovers_a_depth_only_mesh() {
+        let _keep = shader("mesh", MS);
+        let mut desc = base();
+        desc[5..13].fill(0);
+        let desc = with_geometry(desc, MS);
+        let short: &[u64; 13] = desc[..13].try_into().unwrap();
+        // This is the (found none) refusal: no stage at all in the prefix.
+        assert!(prefix_without_geometry(short, &resolve));
+        assert!(producer_geometry(short, &desc, resolve));
+        assert_eq!(recovered_graphics(short, desc, false, resolve), None);
+        let mut p = std::ptr::null();
+        assert_eq!(native_graphics(short, &PIPELINE_IIDS[0], &mut p, resolve), E_NOTIMPL);
+        assert!(p.is_null());
+        let recovered = recovered_graphics(short, desc, true, resolve).expect("depth-only mesh");
+        assert_eq!(native_graphics(&recovered, &PIPELINE_IIDS[0], &mut p, resolve), S_OK);
+        assert_eq!(shaders(p), [("mesh", MS.to_vec())]);
     }
 }
