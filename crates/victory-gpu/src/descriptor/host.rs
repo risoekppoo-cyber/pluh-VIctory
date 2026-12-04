@@ -3504,10 +3504,7 @@ impl HostHeap {
             // (As `mirror`.)
             let stale = self.note_buffer(index, Some(&view), true);
             let old = view_at(shown as u32, (shown >> 32) as u32);
-            let kept = old.is_some_and(|old| match kin(&old, &view) {
-                Kin::Same => true,
-                kin => kin.kept(keep_shown()),
-            });
+            let kept = old.is_some_and(|old| self.keep_before_upload(index, kin(&old, &view), &old, &view));
             if shown == 0 || !kept {
                 #[cfg(feature = "diagnostics")]
                 note_before(index, shown, "neutral");
@@ -6478,6 +6475,46 @@ impl HostHeap {
         self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    /// What a shader can sample until the replacement upload has finished.
+    /// Compare the digests already recorded by texture uploads, without
+    /// reading title memory or treating unobserved relocations as mismatches.
+    fn keep_before_upload(&self, index: u32, kin: Kin, old: &View, new: &View) -> bool {
+        if kin == Kin::Same {
+            return true;
+        }
+        if !kin.kept(keep_shown()) {
+            return false;
+        }
+        static CHECK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if kin != Kin::Moved
+            || !*CHECK.get_or_init(|| {
+                std::env::var_os("VICTORY_KEEP_MOVED_MATCH").is_some_and(|v| v == "1")
+            })
+        {
+            return true;
+        }
+        let differs = placed_upload(old)
+            .filter(|copy| self.holds(index, Some(&copy.texture)))
+            .zip(placed_upload(new))
+            .is_some_and(|(old, new)| {
+                let old = *old.holds.lock().unwrap_or_else(|e| e.into_inner());
+                let new = *new.holds.lock().unwrap_or_else(|e| e.into_inner());
+                different_uploads(old, new)
+            });
+        if differs {
+            static REJECTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = REJECTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if n == 1 || n.is_multiple_of(500) {
+                tracing::info!(
+                    slot = index,
+                    count = n,
+                    "a pending texture did not keep the previous material (VICTORY_KEEP_MOVED_MATCH)"
+                );
+            }
+        }
+        !differs
+    }
+
     /// Makes slot `index` (a dynamic one) a raw buffer view of `len` bytes
     /// of `buffer` from byte `offset` (a multiple of 16): a root SRV with a
     /// size, whose reads past it return zeros instead of reaching whatever
@@ -7106,7 +7143,7 @@ impl HostHeap {
                 // ([`keep_shown`]): black, then grey for a frame or two is
                 // what popped.
                 if is_texture_view(&old) {
-                    let kept = kin.kept(keep_shown());
+                    let kept = self.keep_before_upload(index, kin, &old, &view);
                     rewritten(kin, kept);
                     if kept {
                         drop(held);
@@ -7135,10 +7172,7 @@ impl HostHeap {
                     return Some((view, key, false));
                 }
                 let old = view_at(shown as u32, (shown >> 32) as u32);
-                let kept = old.is_some_and(|old| match kin(&old, &view) {
-                    Kin::Same => true,
-                    kin => kin.kept(keep_shown()),
-                });
+                let kept = old.is_some_and(|old| self.keep_before_upload(index, kin(&old, &view), &old, &view));
                 if shown == 0 || !kept {
                     #[cfg(feature = "diagnostics")]
                     note_before(index, shown, "neutral, new texture");
@@ -9364,6 +9398,23 @@ fn keep_shown() -> u8 {
     *KEEP.get_or_init(|| std::env::var("VICTORY_KEEP_SHOWN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1))
 }
 
+fn placed_upload(view: &View) -> Option<std::sync::Arc<crate::resource::HostTexture>> {
+    let &View::Placed(false, mut resource, ref desc) = view else {
+        return None;
+    };
+    resource[12] &= !TARGET_DEPTH_UNORDERED;
+    let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+    crate::resource::made_copy(crate::resource::placed_known(address, &resource)?)
+}
+
+fn different_uploads(
+    old: Option<(u32, usize, crate::texture::Digest)>,
+    new: Option<(u32, usize, crate::texture::Digest)>,
+) -> bool {
+    matches!((old, new), (Some((from, len, old)), Some((first, size, new)))
+        if from == first && len != 0 && len == size && old != new)
+}
+
 /// Slots that showed a texture and were written with a view of another,
 /// since the start, by [`Kin`] (moved, sized, other, none), and those of
 /// them that kept what they showed.
@@ -9598,6 +9649,8 @@ pub(crate) struct PlacedTexture {
     _owner: Option<crate::resource::ResourceRef>,
 }
 
+const TARGET_DEPTH_UNORDERED: u32 = 0x7;
+
 /// A shader or unordered access view of a texture the title placed in memory
 /// itself, as a view of the resource made for that memory (on first use).
 /// Placed UAVs land on the title's own writable texture when present, else a
@@ -9605,7 +9658,6 @@ pub(crate) struct PlacedTexture {
 /// so they never displace the writer in `TARGETS_AT` and alias it on the GPU.
 pub(crate) fn placed_texture(view: &View) -> Option<PlacedTexture> {
     const BUFFER: u32 = 1;
-    const TARGET_DEPTH_UNORDERED: u32 = 0x7;
     let &View::Placed(unordered, mut resource, ref desc) = view else {
         return None;
     };
@@ -10609,6 +10661,20 @@ void look() {{
         for (kin, kept) in [(Kin::Same, [true; 3]), (Kin::Moved, [false, true, true]), (Kin::Sized, [false, true, true]), (Kin::Other, [false, false, true]), (Kin::None, [false; 3])] {
             assert_eq!([0, 1, 2].map(|keep| kin.kept(keep)), kept, "{kin:?}");
         }
+    }
+
+    #[test]
+    fn moved_uploads_need_comparable_digests_to_reject_an_old_texture() {
+        use crate::texture::digest;
+        let a = digest(b"red");
+        let b = digest(b"tan");
+        let old = Some((0, 3, a));
+        assert!(different_uploads(old, Some((0, 3, b))));
+        assert!(!different_uploads(old, Some((0, 3, a))));
+        assert!(!different_uploads(old, Some((1, 3, b))));
+        assert!(!different_uploads(old, Some((0, 4, b))));
+        assert!(!different_uploads(old, None));
+        assert!(!different_uploads(None, Some((0, 3, b))));
     }
 
     /// A constant buffer view larger than the host takes is cut to what it

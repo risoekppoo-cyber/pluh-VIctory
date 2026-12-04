@@ -1962,10 +1962,41 @@ pub(crate) fn cast_on() -> bool {
 const CASTABLE: windows::core::GUID =
     windows::core::GUID::from_u128(0x5f1c_3a7e_9d24_4b8e_a6f1_27c0_d93e_1b45);
 
-/// A committed texture of the host description `desc` (a 2D one written as
-/// [`CAST_WRITTEN`] by unordered access) that views of [`CAST_READ`] can
-/// show, in the legacy state `state`; `None` where it is not such a texture
-/// or cannot be made (the caller makes it as before).
+#[cfg(windows)]
+fn cast_volumes() -> bool {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+    static VOLUMES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *VOLUMES.get_or_init(|| {
+        if std::env::var_os("VICTORY_ALIAS_CAST_3D").is_none_or(|v| v != "1") {
+            return false;
+        }
+        let Some(host) = crate::host::host() else {
+            return false;
+        };
+        let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
+            Format: DXGI_FORMAT(CAST_READ as i32),
+            ..Default::default()
+        };
+        // SAFETY: the format support structure matches the feature and size.
+        let known = unsafe {
+            host.device.CheckFeatureSupport(
+                D3D12_FEATURE_FORMAT_SUPPORT,
+                (&raw mut support).cast(),
+                size_of::<D3D12_FEATURE_DATA_FORMAT_SUPPORT>() as u32,
+            )
+        };
+        let needed = D3D12_FORMAT_SUPPORT1_TEXTURE3D
+            | D3D12_FORMAT_SUPPORT1_SHADER_LOAD
+            | D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE;
+        known.is_ok() && support.Support1 & needed == needed
+    })
+}
+
+/// A committed texture written as [`CAST_WRITTEN`] by unordered access
+/// that views of [`CAST_READ`] can show. `VICTORY_ALIAS_CAST_3D=1` also
+/// tries this for volumes, so fog can read the writer without alias copies.
+/// Returns `None` if the texture must use the existing copy path.
 #[cfg(windows)]
 fn castable_texture(
     desc: &ResourceDesc,
@@ -1975,12 +2006,13 @@ fn castable_texture(
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
     const TEXTURE2D: u32 = 3;
+    const TEXTURE3D: u32 = 4;
     const UNORDERED: u32 = 4;
     if !cast_on()
-        || desc.dimension != TEXTURE2D
         || desc.format != CAST_WRITTEN
         || desc.flags & UNORDERED == 0
         || desc.sample_count > 1
+        || !(desc.dimension == TEXTURE2D || desc.dimension == TEXTURE3D && cast_volumes())
     {
         return None;
     }
@@ -2090,6 +2122,8 @@ pub(crate) fn shown_cast(this: This) {
         tracing::info!(
             width = r.desc.width,
             height = r.desc.height,
+            dimension = r.desc.dimension,
+            depth_or_layers = r.desc.depth_or_array_size,
             "direct R32_UINT to RGB9E5 alias view"
         );
     }
@@ -6598,6 +6632,17 @@ float4 lit() : SV_Target { return 1.0; }
     #[cfg(windows)]
     #[test]
     fn a_castable_texture_is_read_as_r9g9b9e5() {
+        castable_texture_readback(false);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_castable_volume_is_read_as_r9g9b9e5() {
+        castable_texture_readback(true);
+    }
+
+    #[cfg(windows)]
+    fn castable_texture_readback(volume: bool) {
         use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
         use windows::Win32::Graphics::Direct3D::ID3DBlob;
         use windows::Win32::Graphics::Direct3D12::*;
@@ -6609,13 +6654,18 @@ float4 lit() : SV_Target { return 1.0; }
             eprintln!("no relaxed format casting on this device: nothing to test");
             return;
         }
+        if volume && !cast_volumes() {
+            eprintln!("3D casting unavailable or disabled (VICTORY_ALIAS_CAST_3D)");
+            return;
+        }
         const W: u32 = 16;
+        let depth = if volume { 3 } else { 1 };
         let desc = ResourceDesc {
-            dimension: 3,
+            dimension: if volume { 4 } else { 3 },
             alignment: 0,
             width: u64::from(W),
             height: W,
-            depth_or_array_size: 1,
+            depth_or_array_size: depth as u16,
             mip_levels: 1,
             format: CAST_WRITTEN,
             sample_count: 1,
@@ -6628,36 +6678,52 @@ float4 lit() : SV_Target { return 1.0; }
         shown_uncast(std::ptr::null());
         crate::host::resident(&host.device, &texture).and_then(|()| crate::host::mapped(&host.device)).unwrap();
         assert!(castable(&texture));
-        let packed: Vec<u32> =
-            (0..W * W).map(|i| (i * 7 % 512) | (i * 13 % 512) << 9 | (i * 29 % 512) << 18 | (12 + i % 8) << 27).collect();
+        let packed: Vec<u32> = (0..W * W * depth)
+            .map(|i| {
+                let z = i / (W * W);
+                (i * 7 % 512)
+                    | (i * 13 % 512) << 9
+                    | (i * 29 % 512) << 18
+                    | (12 + (i + z) % 8) << 27
+            })
+            .collect();
         let decode = |p: u32| {
             let scale = 2f32.powi((p >> 27) as i32 - 15 - 9);
             [p & 511, p >> 9 & 511, p >> 18 & 511].map(|m| m as f32 * scale)
         };
         const PITCH: u32 = 256;
-        let (upload, data) = host.upload_buffer(u64::from(PITCH * W)).unwrap();
+        let (upload, data) = host.upload_buffer(u64::from(PITCH * W * depth)).unwrap();
         for (i, &p) in packed.iter().enumerate() {
             let (x, y) = (i as u32 % W, i as u32 / W);
             // SAFETY: inside the mapping.
             unsafe { data.cast::<u32>().add((y * PITCH / 4 + x) as usize).write(p) };
         }
-        let (out, out_data) = host.shared_buffer(u64::from(W * W * 16)).unwrap();
+        let (out, out_data) = host.shared_buffer(u64::from(W * W * depth * 16)).unwrap();
         const SOURCE: &str = r#"
 #define RS "DescriptorTable(SRV(t0)), UAV(u0)"
+#if VOLUME
+Texture3D<float4> t : register(t0);
+#else
 Texture2D<float4> t : register(t0);
+#endif
 RWByteAddressBuffer o : register(u0);
 [RootSignature(RS)]
 [numthreads(16, 16, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
+#if VOLUME
+    o.Store4(((id.z * 16 + id.y) * 16 + id.x) * 16, asuint(t.Load(int4(id, 0))));
+#else
     o.Store4((id.y * 16 + id.x) * 16, asuint(t.Load(int3(id.xy, 0))));
+#endif
 }
 "#;
+        let source = format!("#define VOLUME {}\n{SOURCE}", u8::from(volume));
         let (mut code, mut errors): (Option<ID3DBlob>, Option<ID3DBlob>) = (None, None);
         // SAFETY: the source and names live through the call.
         unsafe {
             D3DCompile(
-                SOURCE.as_ptr().cast(),
-                SOURCE.len(),
+                source.as_ptr().cast(),
+                source.len(),
                 windows::core::s!("cast"),
                 None,
                 None,
@@ -6696,10 +6762,26 @@ void main(uint3 id : SV_DispatchThreadID) {
                 &texture,
                 Some(&D3D12_SHADER_RESOURCE_VIEW_DESC {
                     Format: DXGI_FORMAT(CAST_READ as i32),
-                    ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                    ViewDimension: if volume {
+                        D3D12_SRV_DIMENSION_TEXTURE3D
+                    } else {
+                        D3D12_SRV_DIMENSION_TEXTURE2D
+                    },
                     Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                        Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
+                    Anonymous: if volume {
+                        D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                            Texture3D: D3D12_TEX3D_SRV {
+                                MipLevels: 1,
+                                ..Default::default()
+                            },
+                        }
+                    } else {
+                        D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                            Texture2D: D3D12_TEX2D_SRV {
+                                MipLevels: 1,
+                                ..Default::default()
+                            },
+                        }
                     },
                 }),
                 heap.GetCPUDescriptorHandleForHeapStart(),
@@ -6722,7 +6804,7 @@ void main(uint3 id : SV_DispatchThreadID) {
                             Format: DXGI_FORMAT(CAST_WRITTEN as i32),
                             Width: W,
                             Height: W,
-                            Depth: 1,
+                            Depth: depth,
                             RowPitch: PITCH,
                         },
                     },
@@ -6744,7 +6826,7 @@ void main(uint3 id : SV_DispatchThreadID) {
             l.SetPipelineState(&pso);
             l.SetComputeRootDescriptorTable(0, heap.GetGPUDescriptorHandleForHeapStart());
             l.SetComputeRootUnorderedAccessView(1, out.GetGPUVirtualAddress());
-            l.Dispatch(1, 1, 1);
+            l.Dispatch(1, 1, depth);
             l.ResourceBarrier(&[crate::host::transition(
                 &texture,
                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
@@ -6755,7 +6837,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         }
         assert_eq!(host.log_messages(), None);
         // SAFETY: the mapping, which the dispatch wrote and has run.
-        let got = unsafe { std::slice::from_raw_parts(out_data.cast::<[f32; 4]>(), (W * W) as usize) };
+        let got = unsafe { std::slice::from_raw_parts(out_data.cast::<[f32; 4]>(), packed.len()) };
         for (i, &p) in packed.iter().enumerate() {
             assert_eq!(got[i][..3], decode(p), "texel {i} of packed {p:#x}");
         }
