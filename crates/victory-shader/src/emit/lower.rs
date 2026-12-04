@@ -1666,6 +1666,31 @@ thread_local! {
     pub(super) static TEST_F16_NEAREST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+/// `VICTORY_PACKED_HALF_FULL_SIG=1`: a packed-half pixel input finds its partner rows and
+/// its layout in the console's whole input signature (`x.inputs`), as Foxhound 465a1e95
+/// does. Off: the pruned list (`s.inputs`), which with a linked mesh stage holds only what
+/// that stage writes and can pair rows unlike the console. Part of the translation.
+fn packed_half_full_sig() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_PACKED_HALF_FULL_SIG.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PACKED_HALF_FULL_SIG").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`packed_half_full_sig`], for its thread only.
+    pub(super) static TEST_PACKED_HALF_FULL_SIG: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// The signature a packed-half pixel input's partners and layout come from
+/// ([`packed_half_full_sig`]).
+fn packed_half_sig<'s>(full: &'s [SigElement], pruned: &'s [SigElement]) -> &'s [SigElement] {
+    if packed_half_full_sig() { full } else { pruned }
+}
+
 /// `VICTORY_WAVE_OWN_BITS=0`: a wave OR where not every lane runs is refused as before
 /// ([`super::own_bits`]).
 fn own_bits_on() -> bool {
@@ -12652,7 +12677,10 @@ impl<'a> Lower<'a> {
                 .find(|i| i.row == attribute.row && i.fp16)
                 .map(|i| {
                     let packs = if i.pack2 {
-                        input_packs(&self.x.native.io, &self.s.inputs)
+                        input_packs(
+                            &self.x.native.io,
+                            packed_half_sig(&self.x.inputs, &self.s.inputs),
+                        )
                     } else {
                         Vec::new()
                     };
@@ -12681,7 +12709,8 @@ impl<'a> Lower<'a> {
                 // per dword (`packed_half`); the host's are 32-bit floats.
                 let half = |l: &mut Self, h: u8| -> Result<Option<V>, Why> {
                     let src = if pack2 {
-                        packed_half(&l.s.inputs, &packs, attribute.row, h)
+                        let sig = packed_half_sig(&l.x.inputs, &l.s.inputs);
+                        packed_half(sig, &packs, attribute.row, h)
                     } else {
                         h.is_multiple_of(2).then_some((attribute.row, h / 2))
                     };
@@ -14323,7 +14352,8 @@ impl<'a> Lower<'a> {
                     self.exports.get(&(b, k)).is_some_and(|d| d.done)
                         && self.x.st.guards[b][k] == self.x.st.guards[b][i]
                 });
-            if !(e.done && self.s.pixel || same_as_done) {
+            let early_color = self.s.pixel && matches!(e.target, Target::Color(_)) && super::kill_quads();
+            if !(e.done && self.s.pixel || same_as_done || early_color) {
                 return Err("a conditional export");
             }
             let t = self.s.m.bool(true);
@@ -15519,6 +15549,55 @@ mod tests {
         assert_eq!(p.get(&0), Some(&1));
         assert_eq!(p.get(&3), Some(&4));
         assert_eq!(p.get(&5), None);
+    }
+
+    /// A mesh-linked pixel stage's pruned inputs lack a row the console
+    /// packs: with `VICTORY_PACKED_HALF_FULL_SIG=1` the partner comes from
+    /// the whole signature (row 1), not the next row left in the pruned
+    /// list (row 2).
+    #[test]
+    fn packed_half_partners_come_from_the_full_signature() {
+        use super::super::container::SigElement;
+        use super::{TEST_PACKED_HALF_FULL_SIG, input_packs, packed_half_sig};
+        use crate::native::{PsInput, Usage};
+        let element = |row| SigElement {
+            name: "TEXCOORD".into(),
+            index: row,
+            kind: 0,
+            comp: 9,
+            interp: 2,
+            row: Some(row),
+            col: 0,
+            cols: 4,
+            usage: 0,
+            half: true,
+        };
+        let io = StageIo::Ps {
+            inputs: vec![PsInput {
+                usage: Usage::Generic,
+                row: 0,
+                mask: 0xF,
+                attr: 0,
+                flat: false,
+                fp16: true,
+                pack2: true,
+                row2: 0,
+            }],
+            input_addr: 0,
+            db_shader_control: 0,
+            patches: vec![],
+        };
+        let full: Vec<_> = [0, 1, 2].map(element).into();
+        let pruned: Vec<_> = [0, 2].map(element).into();
+        let packs = |on| {
+            TEST_PACKED_HALF_FULL_SIG.set(Some(on));
+            let p = input_packs(&io, packed_half_sig(&full, &pruned));
+            TEST_PACKED_HALF_FULL_SIG.set(None);
+            p
+        };
+        assert_eq!(packs(true), vec![(0, Some(1))]);
+        // Off: the pruned list's pairing, as before.
+        assert_eq!(packs(false), vec![(0, Some(2))]);
     }
 
     /// The packed pedestrian layouts of the title: an element

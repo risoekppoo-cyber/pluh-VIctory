@@ -149,3 +149,16 @@ Keeping thin lists and restoring write-combined readbacks still produced
 stretched geometry at the guard's doorway. Extreme uses ordinary command
 lists with asynchronous submission, which kept 2× DLSS Frame Generation
 active during the corridor run.
+
+## Follow-up shader fixes
+
+An Extreme run with only `731a39171b568298` left out dispatched
+`02384a60fda6f2d0`, as Sixmoon's face-mesh launch option does. The diner
+capture again showed black arms. Keep both entries in the preset while the
+pass and its inputs are investigated.
+
+Foxhound `465a1e95` supplies the packed half-input layout and partner lookup
+from the full pixel signature (`VICTORY_PACKED_HALF_FULL_SIG=1`). Longroad
+`84f08fb8` supplies the whole-quad kill transformation for glass derivatives
+(`VICTORY_KILL_QUADS=1`). Both switches are opt-in and part of the shader
+cache key.

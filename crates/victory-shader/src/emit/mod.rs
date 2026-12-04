@@ -184,6 +184,28 @@ pub fn loop_limit() -> u32 {
     })
 }
 
+/// Whether a pixel program's kills go on in whole-quad mode as the console's do, without
+/// their early-outs taken lane by lane ([`crate::ir::without_kill_outs`]: helper lanes stay
+/// for the derivatives along triangle edges); off unless `VICTORY_KILL_QUADS=1`. Part of the
+/// translation: the shader cache must key on it.
+pub fn kill_quads() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_KILL_QUADS").is_some_and(|v| v == "1"))
+}
+
+/// A program in the form it is translated in: a pixel program without its kills'
+/// early-outs when [`kill_quads`] is on, any other as it is.
+pub fn pixel_form(p: ir::Program, stage: HwStage) -> ir::Program {
+    pixel_form_with(p, stage, kill_quads())
+}
+
+fn pixel_form_with(p: ir::Program, stage: HwStage, on: bool) -> ir::Program {
+    match stage == HwStage::Ps && on {
+        true => ir::without_kill_outs(&p).unwrap_or(p),
+        false => p,
+    }
+}
+
 /// Whether a pixel shader's helper lane reads its own value where the console reads the first
 /// lane's (`lower.rs` `first_lane`); on unless `VICTORY_HELPER_OWN=0`. Part of the translation:
 /// the shader cache keys on it.
@@ -699,7 +721,7 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
             offset: 0,
             what: "a container without a vertex, pixel, compute or mesh program",
         })?;
-    let p = crate::spill::build(&native)?;
+    let p = pixel_form(crate::spill::build(&native)?, native.stage);
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
     let st = structure::structure(&p);

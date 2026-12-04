@@ -192,6 +192,7 @@ internal sealed class Launcher : Form
         // The Extreme profile uses ordinary command lists to keep character and wall materials
         // intact in the prison sequence. Async submission keeps DLSS Frame Generation active.
         string args = "play \"" + exe + "\" --rtx5080 --ignore-saved-settings --fg-type dlss --dlss " + mode
+            + " --set VICTORY_SHUTDOWN_SECONDS=600"
             + (profile.SelectedIndex == 2 ? "" : " --series-s") + " --fps " + (cap.SelectedIndex == 0 ? "1000" : cap.Text)
             + (frames.SelectedIndex == 0 ? "" : " --framegen " + (frames.SelectedIndex == 1 ? "2" : "3"))
             + " --set VICTORY_RELAY_COPY=" + (fidelityTuning ? "1" : "0")

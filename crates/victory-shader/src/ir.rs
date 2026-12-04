@@ -1071,6 +1071,84 @@ fn mask_or_on_empty(block: &Block) -> Option<[(Value, Value); 2]> {
     Some([word(0)?, word(1)?])
 }
 
+/// A pixel program without the early-outs of its kills (`VICTORY_KILL_QUADS=1`). The
+/// console's compiler kills pixels as `s_andn2 live, live, exec` (`live`: the lanes still to
+/// be written, entry EXEC saved before `s_wqm`) and leaves at once (`s_cbranch_scc0` to the
+/// null export) only when no lane of the wave is left; otherwise it goes on in whole-quad
+/// mode from what is left (`s_wqm` of `live`, ANDed into EXEC), so the helper lanes of live
+/// quads keep running for the derivatives. Taken lane by lane, that branch sent every
+/// non-live lane (every helper lane) out, and edge quads sampled with derivatives from lanes
+/// that were gone. Left out, every lane goes on with EXEC as the console's code makes it, and
+/// a lane that is not live reaches the end without its final export, which discards it. Only
+/// where the way on starts whole-quad mode from that very `live` value. `None` if the
+/// program has no such kill.
+pub(crate) fn without_kill_outs(p: &Program) -> Option<Program> {
+    // The way a kill leaves: the null export and scalar code, ending the program.
+    let kill_end = |b: usize| {
+        let block = &p.blocks[b];
+        block.exit == Exit::End
+            && block.insts.iter().any(|i| matches!(i.fields, Fields::Exp { target: 9, .. }))
+            && block.insts.iter().all(|i| match &i.fields {
+                Fields::Sop { .. } | Fields::Sopp { .. } => true,
+                Fields::Exp { target, src, .. } => *target == 9 && src.iter().all(Option::is_none),
+                _ => false,
+            })
+    };
+    let mut blocks = p.blocks.clone();
+    let mut any = false;
+    for block in &mut blocks {
+        let Exit::Branch { taken, not_taken } = block.exit else {
+            continue;
+        };
+        let [.., kill, branch] = block.insts.as_slice() else {
+            continue;
+        };
+        if branch.name() != "s_cbranch_scc0"
+            || !matches!(kill.name(), "s_andn2_b32" | "s_andn2_b64")
+            || !kill_end(taken)
+        {
+            continue;
+        }
+        // `live = live & ~exec`, whose SCC (some lane left) the branch reads.
+        let Fields::Sop { dst: Some(Operand::Scalar { code: d, .. }), src, .. } = &kill.fields else {
+            continue;
+        };
+        let [Operand::Scalar { code: a, .. }, Operand::Scalar { code: EXEC, .. }] = src.as_slice() else {
+            continue;
+        };
+        let Some(live) = kill.write(Reg::S(*d)) else {
+            continue;
+        };
+        if a != d || branch.read(Reg::Scc).is_none() || branch.read(Reg::Scc) != kill.write(Reg::Scc) {
+            continue;
+        }
+        // The way on: whole-quad mode from that `live`.
+        let wqm = p.blocks[not_taken].insts.first();
+        if !wqm.is_some_and(|i| matches!(i.name(), "s_wqm_b32" | "s_wqm_b64") && i.read(Reg::S(*d)) == Some(live)) {
+            continue;
+        }
+        block.insts.pop();
+        block.exit = Exit::Jump(not_taken);
+        any = true;
+    }
+    if !any {
+        return None;
+    }
+    for block in &mut blocks {
+        block.phis.clear();
+    }
+    link(&mut blocks);
+    // A way out no branch takes any more is left empty: renaming has nothing to give the
+    // registers it reads.
+    for b in 1..blocks.len() {
+        if blocks[b].preds.is_empty() && kill_end(b) {
+            blocks[b].insts.clear();
+        }
+    }
+    split_irreducible(&mut blocks).ok()?;
+    Some(rename(blocks, p.wave64, p.vgprs))
+}
+
 /// As [`without_early_outs`], and also without the branches that only skip a
 /// region when no lane is left for it: an `s_cbranch_execz` whose target is
 /// where the skipped code ends up anyway (`if (c) { ... }` with nothing
@@ -2435,6 +2513,35 @@ mod tests {
         assert_eq!(add.read(Reg::S(0)), Some(phi.value));
         assert_eq!(b1.insts[1].read(Reg::S(0)), add.write(Reg::S(0)));
         assert_eq!(b2.insts[0].name(), "s_endpgm");
+    }
+
+    /// A pixel kill as the console's compiler writes it (`PS_Textured_Eight`): the way on
+    /// starts whole-quad mode from `live` (`wqm_src`) and the early-out ends at the null export.
+    fn kill(wqm_src: u32) -> Vec<u32> {
+        vec![
+            0xBE86_037E,           // 0:  s_mov_b32 s6, exec_lo            (live)
+            0xBEFE_097E,           // 4:  s_wqm_b32 exec_lo, exec_lo
+            0x7C28_10F2,           // 8:  v_cmpx_gt_f32 exec_lo, 1.0, v8   (the lanes to kill)
+            0x8A86_7E06,           // 12: s_andn2_b32 s6, s6, exec_lo
+            0xBF84_0003,           // 16: s_cbranch_scc0 -> 32             (no lane left)
+            0xBE81_0900 | wqm_src, // 20: s_wqm_b32 s1, s<wqm_src>
+            0x877E_017E,           // 24: s_and_b32 exec_lo, exec_lo, s1
+            S_ENDPGM,              // 28
+            0xBEFE_0306,           // 32: s_mov_b32 exec_lo, s6
+            0xF800_1890,
+            0x0000_0000, // 36: exp null off, off, off, off done vm
+            S_ENDPGM,    // 44
+        ]
+    }
+
+    #[test]
+    fn a_kill_goes_on_in_whole_quad_mode() {
+        let p = build_words(&kill(6), false);
+        let q = without_kill_outs(&p).expect("the kill's early-out");
+        assert!(q.blocks.iter().flat_map(|b| &b.insts).all(|i| i.name() != "s_cbranch_scc0"));
+        assert!(matches!(q.blocks[0].exit, Exit::Jump(_)), "{:?}", q.blocks[0].exit);
+        // Not where the way on does not start whole-quad mode from that `live`.
+        assert!(without_kill_outs(&build_words(&kill(7), false)).is_none());
     }
 
     #[test]

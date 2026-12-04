@@ -45,6 +45,40 @@ fn constrained() -> MutexGuard<'static, Vec<Registration>> {
 /// How long the console lets suspend routines run before it ends the title.
 const SUSPEND_DEADLINE: Duration = Duration::from_secs(1);
 
+/// The monotonic shutdown deadline carried across title restarts.
+pub const SHUTDOWN_DEADLINE_ENV: &str = "VICTORY_SHUTDOWN_DEADLINE_MS";
+
+fn shutdown_clock() -> u64 {
+    use windows_sys::Win32::System::SystemInformation::GetTickCount64;
+    // SAFETY: the host clock needs no arguments or initialization.
+    unsafe { GetTickCount64() }
+}
+
+/// Resolve `VICTORY_SHUTDOWN_SECONDS` without extending an inherited deadline.
+pub fn shutdown_deadline(seconds: &str) -> Option<u64> {
+    let limit_ms = seconds.parse::<u64>().ok()?.checked_mul(1000)?;
+    if limit_ms == 0 {
+        return None;
+    }
+    let latest = shutdown_clock().checked_add(limit_ms)?;
+    let previous = std::env::var(SHUTDOWN_DEADLINE_ENV).ok().and_then(|value| value.parse::<u64>().ok());
+    Some(previous.map_or(latest, |deadline| deadline.min(latest)))
+}
+
+/// Expire via the title's normal suspend path, even if rendering stops.
+pub fn arm_shutdown_timer() -> std::io::Result<()> {
+    let Some(deadline) = std::env::var(SHUTDOWN_DEADLINE_ENV).ok().and_then(|value| value.parse::<u64>().ok()) else {
+        return Ok(());
+    };
+    let remaining = Duration::from_millis(deadline.saturating_sub(shutdown_clock()));
+    tracing::info!(?remaining, "game shutdown timer armed");
+    std::thread::Builder::new().name("victory-shutdown-timer".into()).spawn(move || {
+        std::thread::sleep(remaining);
+        end_title("game shutdown timer expired", Box::new(|| {}));
+    })?;
+    Ok(())
+}
+
 const ERROR_INVALID_PARAMETER: u32 = 87;
 
 /// Adds `routine` to `list` and writes its registration id.

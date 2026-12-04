@@ -758,6 +758,11 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     }
     let streamline = streamline_dir(&here);
     let (mut s, series_s) = settings(o, &menu, streamline.as_deref());
+    use victory_hle::modules::lifecycle::{SHUTDOWN_DEADLINE_ENV, shutdown_deadline};
+    s.remove(SHUTDOWN_DEADLINE_ENV);
+    if let Some(deadline) = s.get("VICTORY_SHUTDOWN_SECONDS").and_then(|seconds| shutdown_deadline(seconds)) {
+        s.insert(SHUTDOWN_DEADLINE_ENV.to_owned(), deadline.to_string());
+    }
     for line in framegen_said(&s, streamline.as_deref()) {
         println!("{line}");
     }
