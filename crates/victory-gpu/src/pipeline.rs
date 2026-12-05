@@ -604,6 +604,21 @@ fn stores_by_address(program: &victory_shader::NativeProgram) -> bool {
 }
 
 #[cfg(windows)]
+/// The bound pipeline's main shader, as logged: its pixel or compute
+/// stage's hash, else its first stage's (`VICTORY_FRAME_LOG_DRAWS`).
+pub(crate) fn main_shader(this: This) -> Option<Arc<Shader>> {
+    if this.is_null() {
+        return None;
+    }
+    // SAFETY: the title passes one of our pipelines.
+    let p = unsafe { &*this.cast::<Pipeline>() };
+    p.shaders
+        .iter()
+        .find(|s| matches!(s.stage, "pixel" | "compute"))
+        .or_else(|| p.shaders.first())
+        .cloned()
+}
+
 pub(crate) fn graph_shaders(this: This) -> crate::graph_dump::ShadersRef {
     let mut out = crate::graph_dump::ShadersRef::default();
     if this.is_null() {

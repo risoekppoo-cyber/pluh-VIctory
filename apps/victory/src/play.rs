@@ -488,6 +488,7 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     for (k, v) in o.more.iter().filter_map(|m| m.split_once('=')) {
         s.insert(k.trim().to_owned(), v.trim().to_owned());
     }
+    with_paired_water(&mut s);
     // For the menu: what it shows as the current choices.
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
     set("VICTORY_MENU_CONSOLE", if series_s { "series-s" } else { "series-x" });
@@ -498,6 +499,40 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     set("VICTORY_MENU_FG_TYPE", fg_type);
     set("VICTORY_MENU_FPS", &fps.to_string());
     (s, series_s)
+}
+
+/// The 44 programs ItsYusei99/whiplash-nvidia fc05f1c7 added to `VICTORY_PAIRED_ONLY` for clearer
+/// far water (RTX 4070, Series X with ray tracing; the near water not confirmed): the list that
+/// fixed the water in ProjectLeonida/mandy, among them the water's tile list
+/// `CS_TransmissionVolumetrics_GenerateTiles` (`1aa247ed3653b616`, mandy#2617) and four compute
+/// programs that did not translate on 32-lane hosts.
+const PAIRED_WATER: &str = "1aa247ed3653b616,1f1fbd86759b3da2,b96880482a17f632,d2b169b82f67ec5b,7168dd781ca7efb9,\
+6b82bc7d22016cb5,11276d0c8bbe180a,5e3dd99e0f067aee,57f1b81de55c2842,339d476c267c03c7,39998898c90889b2,c042a10ed3428758,\
+c85cb6bc1cd8e2ad,c80d02ddc38ef279,be6ce5d849d51127,922e1d0ee1e19a85,0ffd3b911e35e7d0,3c9d23fa83d63d43,4031c6c05fa7ec48,\
+bc76c37f9fa3672b,d3e5b737ea7cc150,55d2bce91ec9abcc,f8f712930c606707,40bc5fd052acfdf4,294e7cdd91ebd1f1,b7953a05b189dfc1,\
+a53a7977fe762268,be14e72d86362031,0a5d4f9047b3dce4,8dd8d739047fe557,12b0005a30bc18a9,2620618869072a85,eb9a057a81d18c42,\
+89ed0b981f99573c,b2711644ca5566cc,0903802745985664,ce2378e5e8711aad,136986812880cead,3c196d81eca7ff15,acf14a70f37fb012,\
+f79824724d8e2daf,f0aa2b1e79275592,c4183d3cbee28e8e,2e92491c2ae5472b";
+
+/// `VICTORY_PAIRED_WATER=1` (off by default): [`PAIRED_WATER`] joins `VICTORY_PAIRED_ONLY`, after
+/// the menu's and `--set`'s choices (those already there are not named twice). The shader cache
+/// keys on `VICTORY_PAIRED_ONLY`'s value, so the list's translations are kept apart.
+fn with_paired_water(s: &mut BTreeMap<String, String>) {
+    if s.get("VICTORY_PAIRED_WATER").is_none_or(|v| v != "1") {
+        return;
+    }
+    let only = s.entry("VICTORY_PAIRED_ONLY".to_owned()).or_default();
+    for hash in PAIRED_WATER.split(',') {
+        if !only
+            .split([',', ';', ' '])
+            .any(|h| h.trim().eq_ignore_ascii_case(hash))
+        {
+            if !only.is_empty() {
+                only.push(',');
+            }
+            only.push_str(hash);
+        }
+    }
 }
 
 /// `year-month-day-hour-minute-second` (UTC) of `seconds` since 1970.
@@ -993,6 +1028,49 @@ mod tests {
         );
     }
 
+    /// `VICTORY_PAIRED_WATER=1` adds the 44 water programs to the paired list, once each and
+    /// after the usual ones; without it the list is the launcher's.
+    #[test]
+    fn the_paired_water_list_joins_only_with_its_switch() {
+        let usual = SETTINGS
+            .iter()
+            .find(|(k, _)| *k == "VICTORY_PAIRED_ONLY")
+            .unwrap()
+            .1;
+        let (s, _) = settings(&options(), &[], None);
+        assert_eq!(
+            s.get("VICTORY_PAIRED_ONLY").map(String::as_str),
+            Some(usual)
+        );
+        assert_eq!(PAIRED_WATER.split(',').count(), 44);
+        let mut o = options();
+        o.more = vec!["VICTORY_PAIRED_WATER=1".to_owned()];
+        let (s, _) = settings(&o, &[], None);
+        let only = s.get("VICTORY_PAIRED_ONLY").unwrap();
+        assert!(only.starts_with(usual));
+        let hashes: Vec<&str> = only.split(',').collect();
+        assert_eq!(hashes.len(), usual.split(',').count() + 44);
+        for h in PAIRED_WATER.split(',') {
+            assert_eq!(hashes.iter().filter(|x| **x == h).count(), 1, "{h}");
+        }
+        // Already named: not named twice; and alone, the water list.
+        let mut s = BTreeMap::from([
+            ("VICTORY_PAIRED_WATER".to_owned(), "1".to_owned()),
+            (
+                "VICTORY_PAIRED_ONLY".to_owned(),
+                "1AA247ED3653B616".to_owned(),
+            ),
+        ]);
+        with_paired_water(&mut s);
+        assert_eq!(s["VICTORY_PAIRED_ONLY"].split(',').count(), 44);
+        let mut s = BTreeMap::from([("VICTORY_PAIRED_WATER".to_owned(), "1".to_owned())]);
+        with_paired_water(&mut s);
+        assert_eq!(s["VICTORY_PAIRED_ONLY"], PAIRED_WATER);
+        let mut s = BTreeMap::from([("VICTORY_PAIRED_WATER".to_owned(), "0".to_owned())]);
+        with_paired_water(&mut s);
+        assert!(!s.contains_key("VICTORY_PAIRED_ONLY"));
+    }
+
     #[test]
     fn a_plain_start_is_the_launchers() {
         let dir = Path::new(r"C:\nvidia");
@@ -1004,6 +1082,8 @@ mod tests {
         let get = |k: &str| s.get(k).map(String::as_str);
         // VICTORY_CARD_AWAKE is intentionally omitted from defaults, and output patching switches are not emitted.
         assert_eq!(get("VICTORY_CARD_AWAKE"), None);
+        // The executable patches (run.rs, `upscaler_patch`) are asked for only with `--set`.
+        assert_eq!((get("VICTORY_OUTPUT_PATCH"), get("VICTORY_SERIESX_DLSS")), (None, None));
         // Shader-keying NaN switches stay unset by default so warmed shader caches remain valid.
         assert_eq!(get("VICTORY_NAN_GUARD"), None);
         assert_eq!(get("VICTORY_NAN_METER"), None);

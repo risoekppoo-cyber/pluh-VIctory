@@ -69,6 +69,7 @@ fn listed_by(
     named.contains(&n)
         || first != u64::MAX && ([2, 6, 30, 80].contains(&after) || also.contains(&after))
         || trigger.is_some_and(|t| t.asked(n))
+        || burst_ops(n)
 }
 
 /// With a capture folder, for the frames [`listed`]: `what` is added to
@@ -173,7 +174,60 @@ pub(crate) fn wanted(n: u64) -> bool {
     // run, so single frames cannot be compared between runs).
     let first = WORLD.load(std::sync::atomic::Ordering::Relaxed);
     let in_world = world_on() && first != u64::MAX && n > first && (n - first).is_multiple_of(8);
-    folder().is_some() && (n.is_power_of_two() || listed(n) || before_world || in_world)
+    folder().is_some() && (n.is_power_of_two() || listed(n) || before_world || in_world || burst(n))
+}
+
+/// The last frame of a burst, and the first whose ops a burst records (0:
+/// none).
+static BURST_UNTIL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static BURST_OPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether frame `n` is in a burst that records ops.
+fn burst_ops(n: u64) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let from = BURST_OPS.load(Relaxed);
+    from != 0 && (from..=BURST_UNTIL.load(Relaxed)).contains(&n)
+}
+
+/// `VICTORY_CAPTURE_BURST=<path>`: making the file at `<path>` (looked for
+/// at most once a second) saves the pictures of the next frames one after
+/// another, as many as the file's first number says (60 if it says none),
+/// without their ops unless its second word is `ops` (then they are
+/// [`listed`] too). Flicker that alternates frame by frame falls between
+/// the 8th frames `VICTORY_CAPTURE_WORLD` takes. The file is removed when it
+/// is taken. Unset: nothing is looked for.
+fn burst(n: u64) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    static PATH: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    static LOOKED: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let Some(path) = PATH
+        .get_or_init(|| std::env::var_os("VICTORY_CAPTURE_BURST").filter(|v| !v.is_empty()).map(PathBuf::from))
+        .as_ref()
+    else {
+        return false;
+    };
+    if n <= BURST_UNTIL.load(Relaxed) {
+        return true;
+    }
+    {
+        let mut looked = LOOKED.lock().unwrap_or_else(|e| e.into_inner());
+        if looked.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(1)) {
+            return false;
+        }
+        *looked = Some(std::time::Instant::now());
+    }
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    if std::fs::remove_file(path).is_err() {
+        return false;
+    }
+    let mut words = text.split_whitespace();
+    let count = words.next().and_then(|t| t.parse::<u64>().ok()).unwrap_or(60);
+    BURST_OPS.store(if words.next() == Some("ops") { n + 1 } else { 0 }, Relaxed);
+    BURST_UNTIL.store(n + count, Relaxed);
+    tracing::info!(from = n, count, "VICTORY_CAPTURE_BURST: frames saved one after another");
+    true
 }
 
 /// Saves 8-bit RGBA or BGRA rows (`pitch` bytes apart) as frame `n`.
@@ -860,6 +914,363 @@ static LEVELS: std::sync::Mutex<std::collections::VecDeque<u8>> =
 pub(crate) fn recent_levels() -> Vec<u8> {
     let levels = LEVELS.lock().unwrap_or_else(|e| e.into_inner());
     levels.iter().copied().collect()
+}
+
+/// A buffer view's host copy as the card had it when a draw read it, beside
+/// the title's bytes when the draw was recorded ([`probe_buffer`]).
+struct Probe {
+    frame: u64,
+    address: u64,
+    title: Vec<u8>,
+    readback: ID3D12Resource,
+}
+
+static PROBES: std::sync::Mutex<Vec<Probe>> = std::sync::Mutex::new(Vec::new());
+
+/// `VICTORY_PROBE_STRIDE=<n>` (diagnostics; unset: nothing): buffer views
+/// that draws of the frames listed for capture read, whose length is a
+/// multiple of `n` of 2 to 64 elements, are copied from their host copy into
+/// a read-back buffer right where the draw reads them ([`probe_buffer`]). At the next listed
+/// frame's present (every submission run) each is saved beside the title's
+/// bytes of when the draw was recorded, and `probes.txt` says whether the
+/// card read what the title had written.
+fn probe_stride() -> Option<u64> {
+    static STRIDE: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *STRIDE.get_or_init(|| {
+        folder()?;
+        std::env::var("VICTORY_PROBE_STRIDE").ok()?.trim().parse::<u64>().ok().filter(|&n| n > 0)
+    })
+}
+
+/// Whether a buffer view of `len` bytes at `address` is probed: a multiple
+/// of `stride` of 2 to 64 elements, or (`VICTORY_PROBE_WINDOW=<lo>-<hi>`,
+/// hexadecimal title addresses) one that begins in that window and is no
+/// longer than 1 MiB.
+fn probed(stride: u64, address: u64, len: u64) -> bool {
+    static WINDOW: std::sync::OnceLock<Option<(u64, u64)>> = std::sync::OnceLock::new();
+    let window = *WINDOW.get_or_init(|| {
+        let v = std::env::var("VICTORY_PROBE_WINDOW").ok()?;
+        let (lo, hi) = v.trim().split_once('-')?;
+        let hex = |t: &str| u64::from_str_radix(t.trim().trim_start_matches("0x"), 16).ok();
+        Some((hex(lo)?, hex(hi)?))
+    });
+    (len.is_multiple_of(stride) && (2..=64).contains(&(len / stride)))
+        || window.is_some_and(|(lo, hi)| (lo..hi).contains(&address) && len <= 1 << 20)
+}
+
+/// [`probe_stride`]: notes in `probes.txt` how a draw of a listed frame took
+/// a buffer view of the probed size (`what`, made only then).
+pub(crate) fn probe_note(view: &crate::descriptor::View, what: impl FnOnce() -> String) {
+    use std::io::Write;
+    let Some(stride) = probe_stride() else { return };
+    let Some((address, len)) = crate::descriptor::host::buffer_range(view) else { return };
+    if !probed(stride, address, len) {
+        return;
+    }
+    let frame = crate::queue::presented() + 1;
+    if !listed(frame) {
+        return;
+    }
+    let Some(dir) = folder() else { return };
+    let line = format!("{frame} {address:#x} {len} note {}\n", what());
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("probes.txt")) {
+        let _ = f.write_all(line.as_bytes());
+    }
+}
+
+/// `VICTORY_PROBE_AFTER=<pixel shader hash>:<w>x<h>` (diagnostics; unset:
+/// nothing): right after each indexed draw of that pixel shader in a frame
+/// listed for capture, every texture shaders have written through an
+/// unordered view whose top level is `w` by `h` is copied to a read-back
+/// buffer in the draw's own list, and at the next listed present
+/// `probes.txt` says how many of its bytes are not zero: whether the draw
+/// wrote it.
+fn probe_after_on() -> Option<&'static (String, u64, u32)> {
+    static ON: std::sync::OnceLock<Option<(String, u64, u32)>> = std::sync::OnceLock::new();
+    ON.get_or_init(|| {
+        folder()?;
+        let v = std::env::var("VICTORY_PROBE_AFTER").ok()?;
+        let (hash, size) = v.trim().split_once(':')?;
+        let (w, h) = size.split_once('x')?;
+        Some((hash.to_owned(), w.parse().ok()?, h.parse().ok()?))
+    })
+    .as_ref()
+}
+
+/// The frame's textures written through unordered views, with their host
+/// copies held (the title may release one meanwhile).
+static UAVS: std::sync::Mutex<Vec<(u64, usize, std::sync::Arc<crate::resource::HostTexture>)>> =
+    std::sync::Mutex::new(Vec::new());
+
+struct After {
+    frame: u64,
+    before: bool,
+    seq: usize,
+    resource: usize,
+    readback: ID3D12Resource,
+    footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+}
+
+static AFTERS: std::sync::Mutex<Vec<After>> = std::sync::Mutex::new(Vec::new());
+
+/// [`probe_after_on`]: a texture a shader writes through an unordered view.
+pub(crate) fn note_uav(resource: crate::object::This) {
+    if probe_after_on().is_none() {
+        return;
+    }
+    let frame = crate::queue::presented() + 1;
+    if !listed(frame) {
+        return;
+    }
+    let mut uavs = UAVS.lock().unwrap_or_else(|e| e.into_inner());
+    uavs.retain(|&(f, _, _)| f == frame);
+    if !uavs.iter().any(|&(_, r, _)| r == resource as usize)
+        && let Some(copy) = crate::resource::host_copy(resource)
+    {
+        uavs.push((frame, resource as usize, copy));
+    }
+}
+
+thread_local! {
+    /// [`probe_after_on`]: the scratch copies of table constant buffers the
+    /// draw being prepared on this thread made (buffer, offset, title
+    /// address, length).
+    static SCRATCH: std::cell::RefCell<Vec<(ID3D12Resource, u64, u64, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// [`probe_after_on`]: a table constant buffer's scratch copy a draw made.
+pub(crate) fn note_scratch(buffer: &ID3D12Resource, offset: u64, address: u64, len: u64) {
+    if probe_after_on().is_some() {
+        SCRATCH.with_borrow_mut(|s| s.push((buffer.clone(), offset, address, len)));
+    }
+}
+
+/// [`probe_after_on`]: after a draw of `list` by the shaders `hashes`.
+pub(crate) fn probe_after<'a>(list: &crate::host::HostList, before: bool, mut hashes: impl Iterator<Item = &'a str>) {
+    let Some((hash, w, h)) = probe_after_on() else { return };
+    let scratch = if before { Vec::new() } else { SCRATCH.with_borrow_mut(std::mem::take) };
+    if !hashes.any(|s| s == hash) {
+        return;
+    }
+    // The card's copies of the draw's table constants, as it ran.
+    for (buffer, offset, address, len) in &scratch {
+        probe_buffer(list, buffer, *offset, *address, *len);
+    }
+    let frame = crate::queue::presented() + 1;
+    if !listed(frame) {
+        return;
+    }
+    let Some(host) = crate::host::host() else { return };
+    let uavs: Vec<(usize, std::sync::Arc<crate::resource::HostTexture>)> = UAVS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|&&(f, _, _)| f == frame)
+        .map(|(_, r, c)| (*r, c.clone()))
+        .collect();
+    for (resource, copy) in uavs {
+        let texture = &copy.texture;
+        // SAFETY: a live resource.
+        let d = unsafe { texture.GetDesc() };
+        // One-slice 2D textures only: the volume textures of that size are
+        // others' (compute queues write them meanwhile).
+        if d.Width != *w || d.Height != *h || d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.DepthOrArraySize != 1 {
+            continue;
+        }
+        // To a copy's source and back to the state the list had it in.
+        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
+        let moved = list.transition(resource as crate::object::This, 0x800);
+        let read = {
+            if let Some((t, was)) = moved {
+                let barrier = crate::host::transition(t, State(was as i32), State(0x800));
+                // SAFETY: an open list and a live texture.
+                unsafe { list.list.ResourceBarrier(&[barrier]) };
+            }
+            let read = read_back(&host.device, &list.list, texture);
+            if let Some((t, was)) = moved {
+                let _ = list.transition(resource as crate::object::This, was);
+                let barrier = crate::host::transition(t, State(0x800), State(was as i32));
+                // SAFETY: as above.
+                unsafe { list.list.ResourceBarrier(&[barrier]) };
+            }
+            read
+        };
+        if let Some((readback, footprint)) = read {
+            let mut afters = AFTERS.lock().unwrap_or_else(|e| e.into_inner());
+            let seq = afters.len();
+            afters.push(After { frame, before, seq, resource, readback, footprint });
+        }
+    }
+}
+
+/// [`probe_after_on`]: the read-backs of frames before `frame`, to `probes.txt`.
+fn afters_flush(frame: u64, dir: &std::path::Path) {
+    use std::io::Write;
+    let done: Vec<After> = {
+        let mut afters = AFTERS.lock().unwrap_or_else(|e| e.into_inner());
+        let (done, left) = std::mem::take(&mut *afters).into_iter().partition(|a| a.frame < frame);
+        *afters = left;
+        done
+    };
+    let mut lines = String::new();
+    for a in done {
+        let f = a.footprint.Footprint;
+        let pitch = f.RowPitch as usize;
+        let row = (f.Width as usize * 4).min(pitch);
+        let rows = f.Height as usize * f.Depth.max(1) as usize;
+        let mut data = std::ptr::null_mut();
+        // SAFETY: a read-back buffer of the footprint's rows whose copy has run.
+        let nonzero = unsafe {
+            if a.readback.Map(0, None, Some(&mut data)).is_err() {
+                continue;
+            }
+            let bytes = std::slice::from_raw_parts(data.cast::<u8>(), pitch * rows);
+            let n: usize = (0..rows).map(|y| bytes[y * pitch..y * pitch + row].iter().filter(|&&b| b != 0).count()).sum();
+            // The rows themselves, packed, to look at.
+            let packed: Vec<u8> = (0..rows).flat_map(|y| bytes[y * pitch..y * pitch + pitch.min(f.Width as usize * 16)].iter().copied()).collect();
+            let when = if a.before { "before" } else { "after" };
+            let _ = std::fs::write(dir.join(format!("{when}-{}-{:#x}-{}-{}x{}-f{}.bin", a.frame, a.resource, a.seq, f.Width, f.Height, f.Format.0)), packed);
+            a.readback.Unmap(0, None);
+            n
+        };
+        lines.push_str(&format!(
+            "{} {} {:#x} {}x{}x{} f{} nonzero {nonzero} seq {}\n",
+            a.frame,
+            if a.before { "before" } else { "after" },
+            a.resource,
+            f.Width,
+            f.Height,
+            f.Depth,
+            f.Format.0,
+            a.seq
+        ));
+    }
+    if !lines.is_empty()
+        && let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("probes.txt"))
+    {
+        let _ = file.write_all(lines.as_bytes());
+    }
+}
+
+/// `VICTORY_PROBE_FILL=<n>` (diagnostics; unset: nothing): at a submission's
+/// deferred fill of a table constant buffer the title declared as `n` bytes,
+/// in a frame listed for capture, `probes.txt` gets the hash of the title's
+/// bytes as they are copied, to set beside the ops log's hash of when the
+/// draw was recorded.
+pub(crate) fn probe_fill(src: usize, declared: usize) {
+    use std::io::Write;
+    static SIZE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let Some(size) = *SIZE.get_or_init(|| {
+        folder()?;
+        std::env::var("VICTORY_PROBE_FILL").ok()?.trim().parse::<usize>().ok()
+    }) else {
+        return;
+    };
+    let frame = crate::queue::presented() + 1;
+    if declared != size || !listed(frame) || !crate::texture::committed(src as *const u8, declared) {
+        return;
+    }
+    // SAFETY: `declared` committed bytes of title memory.
+    let b = unsafe { std::slice::from_raw_parts(src as *const u8, declared) };
+    let hash = b.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &x| (h ^ u64::from(x)).wrapping_mul(0x100_0000_01b3));
+    let Some(dir) = folder() else { return };
+    let line = format!("{frame} {src:#x} {declared} fill hash {hash:016x}\n");
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("probes.txt")) {
+        let _ = f.write_all(line.as_bytes());
+    }
+}
+
+/// [`probe_stride`]: copies `len` bytes at `offset` of `buffer`, the host copy
+/// of title memory at `address`, as `list` runs.
+pub(crate) fn probe_buffer(list: &crate::host::HostList, buffer: &ID3D12Resource, offset: u64, address: u64, len: u64) {
+    let Some(stride) = probe_stride() else { return };
+    if !probed(stride, address, len) {
+        return;
+    }
+    let frame = crate::queue::presented() + 1;
+    if !listed(frame) || !crate::texture::committed(address as *const u8, len as usize) {
+        return;
+    }
+    let Some(host) = crate::host::host() else { return };
+    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: len,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        ..Default::default()
+    };
+    let mut readback: Option<ID3D12Resource> = None;
+    // SAFETY: plain creation; an open list; `buffer` holds `offset + len`
+    // bytes (the view's range of its host copy).
+    unsafe {
+        if host
+            .device
+            .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut readback)
+            .is_err()
+        {
+            return;
+        }
+        let Some(readback) = readback else { return };
+        list.list.CopyBufferRegion(&readback, 0, buffer, offset, len);
+        // SAFETY: `len` committed bytes of title memory.
+        let title = std::slice::from_raw_parts(address as *const u8, len as usize).to_vec();
+        PROBES.lock().unwrap_or_else(|e| e.into_inner()).push(Probe { frame, address, title, readback });
+    }
+}
+
+/// At a listed frame's present, every submission run: saves the probes of
+/// earlier frames ([`probe_stride`]).
+pub(crate) fn probes_flush(frame: u64) {
+    use std::io::Write;
+    let Some(dir) = folder() else { return };
+    afters_flush(frame, dir);
+    let done: Vec<Probe> = {
+        let mut probes = PROBES.lock().unwrap_or_else(|e| e.into_inner());
+        let (done, left) = std::mem::take(&mut *probes).into_iter().partition(|p| p.frame < frame);
+        *probes = left;
+        done
+    };
+    if done.is_empty() {
+        return;
+    }
+    let hash = |b: &[u8]| b.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &x| (h ^ u64::from(x)).wrapping_mul(0x100_0000_01b3));
+    let mut lines = String::new();
+    for p in done {
+        let len = p.title.len();
+        let mut data = std::ptr::null_mut();
+        // SAFETY: a read-back buffer of `len` bytes whose copy has run.
+        let card = unsafe {
+            if p.readback.Map(0, None, Some(&mut data)).is_err() {
+                continue;
+            }
+            let card = std::slice::from_raw_parts(data.cast::<u8>(), len).to_vec();
+            p.readback.Unmap(0, None);
+            card
+        };
+        // SAFETY: as when probed; title memory stays committed.
+        let now = unsafe { std::slice::from_raw_parts(p.address as *const u8, len) };
+        let differ = card.iter().zip(&p.title).filter(|(a, b)| a != b).count();
+        lines.push_str(&format!(
+            "{} {:#x} {} title {:016x} card {:016x} now {:016x} bytes differing {differ}\n",
+            p.frame,
+            p.address,
+            len,
+            hash(&p.title),
+            hash(&card),
+            hash(now)
+        ));
+        if differ != 0 {
+            let _ = std::fs::write(dir.join(format!("probe-{}-{:#x}-card.bin", p.frame, p.address)), &card);
+            let _ = std::fs::write(dir.join(format!("probe-{}-{:#x}-title.bin", p.frame, p.address)), &p.title);
+        }
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("probes.txt")) {
+        let _ = f.write_all(lines.as_bytes());
+    }
 }
 
 #[cfg(test)]

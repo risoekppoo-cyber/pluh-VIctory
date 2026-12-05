@@ -56,6 +56,7 @@ const KEYED_SWITCHES: &[&str] = &[
     "VICTORY_LIVE_QUADS",
     "VICTORY_KILL_QUADS",
     "VICTORY_PACKED_HALF_FULL_SIG",
+    "VICTORY_WAVE32_PIXEL_LANES",
     "VICTORY_D16_BITS",
     "VICTORY_LDS_FLAGS",
     "VICTORY_EARLY_DEPTH",
@@ -420,7 +421,7 @@ fn host_shader_with_hit(container: &[u8]) -> Result<(HostShader, bool), String> 
             let key = probe_cache_key(key, hash16, empty_probes_enabled());
             if single_flight::on() {
                 let id = *blake3::hash(&[&key[..], hash.as_bytes()].concat()).as_bytes();
-                single_flight::one(id, || cached_with_hit(cache, &key, container, &translate))
+                single_flight::one(id, || cached_with_hit(cache, &key, container, translate))
             } else {
                 cached_with_hit(cache, &key, container, translate)
             }

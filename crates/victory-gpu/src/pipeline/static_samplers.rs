@@ -289,7 +289,7 @@ fn new_epoch() -> u64 {
     (nanos ^ pid.wrapping_mul(0x9e37_79b9_7f4a_7c15)).max(1)
 }
 
-fn aniso_point_mip(device: &ID3D12Device) -> bool {
+pub(crate) fn aniso_point_mip(device: &ID3D12Device) -> bool {
     static SUPPORTED: OnceLock<bool> = OnceLock::new();
     *SUPPORTED.get_or_init(|| {
         let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS19::default();

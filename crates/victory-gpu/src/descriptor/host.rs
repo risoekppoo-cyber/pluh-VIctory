@@ -1020,7 +1020,11 @@ pub(crate) struct Spans {
     /// out once for each (a title writes the views of a few thousand
     /// descriptions, thousands of times a frame).
     sizes: std::collections::HashMap<[u32; 14], Option<u64>>,
+    /// `VICTORY_VIEW_REPOINT`: the slots left out, by span ([`repoint`]).
+    orphans: repoint::Orphans,
 }
+
+mod repoint;
 
 /// When a view the title writes makes an older view of other memory stale.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1102,11 +1106,15 @@ impl Spans {
             Rule::Overlap | Rule::Never => self.overlapping(start, end),
         };
         let mut stale = Vec::new();
+        // (The clock only when slots left out are kept: a title writes thousands of views a frame.)
+        let now = if self.orphans.enabled() { crate::host::now_ms() } else { 0 };
         for at in clashing {
             if at == start && same(self.by_start.get(&at)) {
                 continue;
             }
             if !newer || rule == Rule::Never {
+                // Left out: due again when memory under it changes ([`repoint`]).
+                self.orphans.left_out(index, start, end, now);
                 return stale;
             }
             if let Some((old_end, slots)) = self.by_start.remove(&at) {
@@ -1127,6 +1135,7 @@ impl Spans {
                 }
                 for slot in slots {
                     self.by_slot.remove(&slot);
+                    self.orphans.left_out(slot, at, old_end, now);
                     stale.push(slot);
                 }
             }
@@ -1218,13 +1227,20 @@ impl Spans {
     fn forget(&mut self, index: u32) {
         self.forget_tabled(index);
         self.first.remove(&index);
+        // (Holds something else now: not kept as left out either.)
+        self.orphans.forget(index);
         let Some(start) = self.by_slot.remove(&index) else {
             return;
         };
         if let Some(span) = self.by_start.get_mut(&start) {
             span.1.remove(&index);
             if span.1.is_empty() {
+                let end = span.0;
                 self.by_start.remove(&start);
+                // The slots its view left out may be noted now ([`repoint`]).
+                if self.orphans.enabled() {
+                    self.orphans.touched(start, end, repoint::Why::Freed, crate::host::now_ms());
+                }
             }
         }
     }
@@ -3137,6 +3153,12 @@ impl HostHeap {
         use std::sync::atomic::Ordering::Relaxed;
         self.texture_slots_page_written(frame);
         let mut ranges = std::mem::take(&mut *REMAPPED.lock().unwrap_or_else(|e| e.into_inner()));
+        // `VICTORY_VIEW_REPOINT`: slots left out of the spans under this memory, or whose
+        // clashing span went, due next frame ([`repoint`]; off: nothing).
+        if repoint::on() {
+            join(&mut ranges);
+            self.repoint(&ranges, frame, 1);
+        }
         if ranges.is_empty() {
             return 0;
         }
@@ -3198,6 +3220,8 @@ impl HostHeap {
             return 0;
         }
         let due = crate::watch::page_writes() & 2 != 0;
+        // `VICTORY_VIEW_REPOINT`: slots left out of the spans under written memory ([`repoint`]).
+        self.repoint(&ranges, frame, PAGE_WRITE_AFTER);
         let made_due = self.slots_written_under(&ranges, frame, due)[2];
         if !due {
             let mut kept = BAKE_PAGE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
@@ -4561,6 +4585,7 @@ impl HostHeap {
                 let tex_epoch = crate::resource::texture_invalidated_epoch();
                 let targets_epoch = crate::resource::targets_epoch();
                 let copies_epoch = crate::host::copies_invalidated_epoch();
+                let copies_changed = crate::host::copies_epoch();
                 let loose_epoch = crate::host::loose_overlap_epoch();
                 let buf_views_epoch = super::views_forgotten_epoch();
                 let keep_lv = list_views_keep();
@@ -4593,6 +4618,7 @@ impl HostHeap {
                         || full
                 };
                 if wipe {
+                    crate::framelog::ev(crate::framelog::E::ListViewsWiped, 1);
                     if thin_split {
                         if frame_expired {
                             LIST_VIEWS_SPLIT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -4781,6 +4807,7 @@ impl HostHeap {
                                     entry_tex_epoch: tex_epoch,
                                     entry_copies_epoch: copies_epoch,
                                     entry_buf_views_epoch: buf_views_epoch,
+                                    entry_copies_changed: copies_changed,
                                     sparse,
                                 };
                                 if shared_lv {
@@ -4824,9 +4851,10 @@ impl HostHeap {
                                 copies_epoch,
                                 e.entry_buf_views_epoch,
                                 buf_views_epoch,
-                            )
+                            ) || kept_copy_moved(e, copies_changed)
                         };
                         if need_reval {
+                            crate::framelog::ev(crate::framelog::E::KeptRemade, 1);
                             if thin_split {
                                 LIST_VIEWS_SPLIT[9].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             }
@@ -4886,6 +4914,7 @@ impl HostHeap {
                                     entry_tex_epoch: tex_epoch,
                                     entry_copies_epoch: copies_epoch,
                                     entry_buf_views_epoch: buf_views_epoch,
+                                    entry_copies_changed: copies_changed,
                                     sparse,
                                 })
                             });
@@ -5012,6 +5041,8 @@ impl HostHeap {
                         t_hit_emit += t.elapsed().as_nanos() as u64;
                     }
                 }
+                crate::framelog::ev(crate::framelog::E::ListViewHits, lv_hits);
+                crate::framelog::ev(crate::framelog::E::ListViewMisses, lv_misses);
                 if thin_split {
                     use std::sync::atomic::Ordering::Relaxed;
                     if lv_hits > 0 {
@@ -6087,6 +6118,8 @@ impl HostHeap {
                 LIST_VIEWS_SPLIT[8].fetch_add(1, Relaxed);
             }
 
+            crate::framelog::ev(crate::framelog::E::ListViewHits, lv_hits);
+            crate::framelog::ev(crate::framelog::E::ListViewMisses, lv_misses);
             if thin_split {
                 if lv_hits > 0 {
                     LIST_VIEWS_SPLIT[0].fetch_add(lv_hits, Relaxed);
@@ -6204,6 +6237,7 @@ impl HostHeap {
                         entry_tex_epoch: crate::resource::texture_invalidated_epoch(),
                         entry_copies_epoch: crate::host::copies_invalidated_epoch(),
                         entry_buf_views_epoch: super::views_forgotten_epoch(),
+                        entry_copies_changed: crate::host::copies_epoch(),
                         sparse,
                     });
                     views.made.insert(words, idx);
@@ -8348,7 +8382,7 @@ fn make_twinned(
             Some(None)
         }
         View::ConsoleSampler(words) => {
-            let desc = crate::sampler::console(words);
+            let desc = crate::sampler::console(words, crate::sampler::heap_aniso_point_mip(device));
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some(None)
@@ -9085,7 +9119,7 @@ fn make_twinned_fast(
             }
         }
         View::ConsoleSampler(words) => {
-            let desc = crate::sampler::console(words);
+            let desc = crate::sampler::console(words, crate::sampler::heap_aniso_point_mip(device));
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             MakeFastOutcome::Made {
@@ -11944,6 +11978,9 @@ struct ListView {
     entry_copies_epoch: u64,
     /// (`VICTORY_LIST_VIEWS_KEEP`) Per-entry buffer-view forgotten epoch.
     entry_buf_views_epoch: u64,
+    /// (`VICTORY_LIST_VIEWS_COPIES`) `copies_epoch` at which `buf_copy` was
+    /// last found to be the copy `buffer_copy` gives.
+    entry_copies_changed: u64,
     /// For sparse (`Tiled`) textures: `(resource, first_shown)` baked into `at`.
     sparse: Option<(usize, u32)>,
 }
@@ -11954,6 +11991,45 @@ struct ListView {
 pub(crate) fn list_views_keep() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_LIST_VIEWS_KEEP").is_some_and(|v| v == "1"))
+}
+
+/// (`VICTORY_LIST_VIEWS_COPIES=1`, default off) With `VICTORY_LIST_VIEWS_KEEP`,
+/// a kept buffer view is made again when another host copy of title memory
+/// now covers it. A new copy registered over the view's range moves only
+/// `copies_epoch`, not `copies_invalidated_epoch`, and leaves the old copy
+/// not stale, so the kept descriptor went on naming the old copy while every
+/// other path refreshed the new one. With `VICTORY_TABLE_MEMO` skipping the
+/// listed path's own refresh, the GPU read old bytes: the prison lighting
+/// flickered every few frames (KEEP + TABLE_MEMO + SUBMIT_FAST all needed).
+pub(crate) fn list_views_copies() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LIST_VIEWS_COPIES").is_some_and(|v| v == "1"))
+}
+
+/// (`VICTORY_LIST_VIEWS_COPIES`) Whether kept entry `e` names another host
+/// copy than [`buffer_copy`] gives now; stamps it with `changed` if not.
+#[inline]
+fn kept_copy_moved(e: &mut ListView, changed: u64) -> bool {
+    if !list_views_copies() || e.entry_copies_changed == changed {
+        return false;
+    }
+    let Some(kept) = &e.buf_copy else {
+        return false;
+    };
+    let now = buffer_copy(&e.view);
+    let moved = copy_moved(kept, now.as_ref());
+    if moved {
+        crate::framelog::ev(crate::framelog::E::KeptCopyMoved, 1);
+    } else {
+        e.entry_copies_changed = changed;
+    }
+    moved
+}
+
+/// The pure rule of [`kept_copy_moved`]: the same copy over the same range.
+#[inline]
+fn copy_moved<T>(kept: &(std::sync::Arc<T>, u64, u64), now: Option<&(std::sync::Arc<T>, u64, u64)>) -> bool {
+    !now.is_some_and(|n| std::sync::Arc::ptr_eq(&kept.0, &n.0) && kept.1 == n.1 && kept.2 == n.2)
 }
 
 /// Experiments for the persistent-list descriptor path (`VICTORY_LIST_VIEWS_KEEP_FAST=1`).
@@ -12191,6 +12267,8 @@ fn shared_list_views_lookup(
         entry_tex_epoch: tex_epoch,
         entry_copies_epoch: copies_epoch,
         entry_buf_views_epoch: buf_views_epoch,
+        // Checked again on first use (`VICTORY_LIST_VIEWS_COPIES`).
+        entry_copies_changed: 0,
         sparse: e.sparse,
     };
     Some(out)
@@ -13599,6 +13677,20 @@ mod bake_flip_tests {
             assert_eq!(heap.sparse_dyn_count.load(std::sync::atomic::Ordering::Acquire), 0);
             assert_eq!(SPARSE_DYN_PENDING.load(std::sync::atomic::Ordering::Acquire), before);
         }
+    }
+
+    /// `VICTORY_LIST_VIEWS_COPIES`: a kept buffer view is made again only
+    /// when another copy, or the same copy over another range, covers it now.
+    #[test]
+    fn list_views_copies_remakes_views_of_moved_copies() {
+        let a = std::sync::Arc::new(1u8);
+        let b = std::sync::Arc::new(1u8);
+        let kept = (a.clone(), 0x1000, 64);
+        assert!(!copy_moved(&kept, Some(&(a.clone(), 0x1000, 64))));
+        assert!(copy_moved(&kept, Some(&(b, 0x1000, 64))));
+        assert!(copy_moved(&kept, Some(&(a.clone(), 0x1040, 64))));
+        assert!(copy_moved(&kept, Some(&(a, 0x1000, 32))));
+        assert!(copy_moved(&kept, None));
     }
 
     /// Deterministic invalidation matrix for `VICTORY_LIST_VIEWS_KEEP=1`.

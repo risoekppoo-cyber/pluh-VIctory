@@ -200,6 +200,7 @@ macro_rules! once {
 }
 
 pub(crate) mod fsr;
+mod stretch;
 
 struct Library(windows_sys::Win32::Foundation::HMODULE);
 
@@ -315,6 +316,51 @@ static FG_ON: AtomicU64 = AtomicU64::new(0);
 static FG_OFF: AtomicU64 = AtomicU64::new(0);
 static FG_SHOWN: AtomicU64 = AtomicU64::new(0);
 static EVALUATED_ALL: AtomicU64 = AtomicU64::new(0);
+
+/// `VICTORY_UPSCALE_FALLBACK=1` ([`stretch::on`]): DLSS's "out of VRAM" answers (`slEvaluateFeature`
+/// result 39) in the present window of upscalings, the upscalings counted (high 32 bits) and the
+/// failures among them (low 32). [`OUT_OF_VRAM_STEP`] failures within [`OUT_OF_VRAM_WINDOW`]
+/// upscalings (about four seconds at 30 fps) are said, failures with successes between them too
+/// (not only a run of them); a window without that many starts again. [`OUT_OF_VRAM_SAID`]: how
+/// many windows were full, since the start. From Foxhound 889d607 (its budget step-down is not
+/// here: this tree has no DLSS memory budget to step down).
+static OUT_OF_VRAM: AtomicU64 = AtomicU64::new(0);
+/// Upscalings stretched in DLSS's place since the last frame-rate line ([`stretch_evaluate`]).
+static STRETCHED: AtomicU64 = AtomicU64::new(0);
+static OUT_OF_VRAM_SAID: AtomicU64 = AtomicU64::new(0);
+const RESULT_OUT_OF_VRAM: i32 = 39;
+const OUT_OF_VRAM_STEP: u64 = 30;
+const OUT_OF_VRAM_WINDOW: u64 = 120;
+
+/// [`OUT_OF_VRAM`] after one more upscaling (`out_of_vram`: DLSS answered so), and whether the
+/// window filled now.
+fn out_of_vram_next(state: u64, out_of_vram: bool) -> (u64, bool) {
+    let (seen, failed) = ((state >> 32) + 1, (state & 0xffff_ffff) + u64::from(out_of_vram));
+    if failed >= OUT_OF_VRAM_STEP {
+        return (0, true);
+    }
+    if seen >= OUT_OF_VRAM_WINDOW {
+        return (0, false);
+    }
+    ((seen << 32) | failed, false)
+}
+
+/// An upscaling's answer into [`OUT_OF_VRAM`]; a full window is said.
+fn note_out_of_vram(out_of_vram: bool) {
+    let mut full = false;
+    let _ = OUT_OF_VRAM.fetch_update(Relaxed, Relaxed, |state| {
+        let (next, now) = out_of_vram_next(state, out_of_vram);
+        full = now;
+        Some(next)
+    });
+    if full {
+        let windows = OUT_OF_VRAM_SAID.fetch_add(1, Relaxed) + 1;
+        tracing::warn!(
+            windows,
+            "DLSS: {OUT_OF_VRAM_STEP} upscalings out of the card's memory within {OUT_OF_VRAM_WINDOW} (they were stretched instead, VICTORY_UPSCALE_FALLBACK=1)"
+        );
+    }
+}
 
 /// The driver's DLSS refused the evaluations Streamline gave it ("NGX
 /// evaluate feature failed", reported through [`log_message`]), and how
@@ -1314,7 +1360,10 @@ pub fn upscale(up: &Upscale) -> Taken {
             if framegen {
                 note(host, &up, id);
             }
-            dlss && evaluate(host, &up, id)
+            // A failed DLSS upscaling falls back to the plain stretch of the scene over the
+            // output with `VICTORY_UPSCALE_FALLBACK=1`: the title's own upscaling does not run
+            // for this frame (`Taken::Dlss`), so without it the output keeps the frame before.
+            dlss && (evaluate(host, &up, id) || stretch::on() && stretch_evaluate(host, &up))
         }),
     );
     if !asked {
@@ -1326,6 +1375,59 @@ pub fn upscale(up: &Upscale) -> Taken {
 /// The title's own upscaling ran for this reason.
 pub fn forwarded() {
     FORWARDED.fetch_add(1, Relaxed);
+}
+
+/// `VICTORY_UPSCALE_FALLBACK=1`: an upscaling neither DLSS nor the title's own FidelityFX may do
+/// (a context made smaller than asked, `victory_hle::modules::fidelityfx`) is the plain stretch of
+/// its scene over its output, recorded at this place of the title's list. Whether it was asked
+/// for there; off, or without the textures or a host list, false (the output then keeps the
+/// frame before, as before).
+pub fn stretch_in_place(up: &Upscale) -> bool {
+    if !stretch::on()
+        || up.resources[COLOUR].0.is_null()
+        || up.resources[OUTPUT].0.is_null()
+        || up.camera.render.contains(&0)
+        || up.camera.output.contains(&0)
+    {
+        return false;
+    }
+    let up = *up;
+    crate::list::external(up.list, Box::new(move |host| stretch_evaluate(host, &up)))
+}
+
+/// The plain stretch of `up`'s scene over its output ([`stretch`]), recorded into `host` where
+/// the title's list is now. Whether it recorded anything.
+fn stretch_evaluate(host: &crate::host::HostList, up: &Upscale) -> bool {
+    let fail = |why: &str| {
+        once!(warn, "upscale fallback: the plain stretch was not recorded: {why} (the output keeps what it had)");
+        false
+    };
+    let (colour, _) = up.resources[COLOUR];
+    let (output, output_state) = up.resources[OUTPUT];
+    if crate::external::prepare_input(host, colour).is_none() {
+        return fail("the scene could not be prepared");
+    }
+    // Read by a compute shader: the scene where non-pixel and pixel shaders read it, the output
+    // in unordered access.
+    let (Some((scene, readable)), Some((target, legal))) = (
+        crate::external::host_texture(host, colour, 0xc0),
+        crate::external::host_texture(host, output, plan::output_state(output_state)),
+    ) else {
+        return fail("a texture has no host copy");
+    };
+    if readable & 0x40 == 0 {
+        return fail("the scene cannot be read by a compute shader");
+    }
+    if legal != 0x8 {
+        return fail("the output cannot be in unordered access");
+    }
+    if let Err(why) = stretch::record(&host.list, &scene, &target, up.camera.render, up.camera.output) {
+        return fail(why);
+    }
+    crate::external::output_written(output);
+    STRETCHED.fetch_add(1, Relaxed);
+    once!(info, "upscale fallback: an upscaling was the plain stretch of the scene (VICTORY_UPSCALE_FALLBACK=1)");
+    true
 }
 
 /// What an upscaling's textures must be for DLSS, checked on the title's
@@ -1458,6 +1560,7 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
     let camera = up.camera;
     let fail = |why: &str| {
         FAILED.fetch_add(1, Relaxed);
+        crate::framelog::ev(crate::framelog::E::UpscaleFailures, 1);
         tracing::warn!(id, "DLSS: the upscaling was not recorded: {why} (the output keeps what it had)");
         false
     };
@@ -1493,6 +1596,26 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
     crate::external::output_written(up.resources[OUTPUT].0);
     EVALUATED.fetch_add(1, Relaxed);
     let all = EVALUATED_ALL.fetch_add(1, Relaxed) + 1;
+    crate::framelog::ev(crate::framelog::E::Upscales, 1);
+    if camera.reset {
+        crate::framelog::ev(crate::framelog::E::UpscaleResets, 1);
+    }
+    crate::framelog::upscale(|| {
+        format!(
+            "render {:?} output {:?} mode {} preset {} jitter {:?} mvec_scale {:?} depth_inverted {} auto_exposure {} reactive {} near {} far {}",
+            camera.render,
+            camera.output,
+            plan::sl_mode_name(recorded.mode),
+            plan.asked.preset,
+            recorded.jitter,
+            recorded.mvec_scale,
+            camera.depth_inverted(),
+            textures[EXPOSURE].is_none(),
+            textures[REACTIVE].is_some(),
+            recorded.near,
+            recorded.far,
+        )
+    });
     if all == 1 || recorded.changed {
         tracing::info!(
             render = ?camera.render,
@@ -1623,6 +1746,9 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     inputs.extend(tags.iter_mut().map(|t| std::ptr::from_ref(&t.base)));
     // SAFETY: an open command list; inputs that live through the call.
     let code = unsafe { (sl.evaluate_feature)(abi::FEATURE_DLSS, token, inputs.as_ptr(), inputs.len() as u32, list) };
+    if stretch::on() {
+        note_out_of_vram(code == RESULT_OUT_OF_VRAM);
+    }
     if code != 0 {
         return Err(format!("slEvaluateFeature: {} ({code})", abi::result_name(code)));
     }
@@ -2511,6 +2637,16 @@ pub(crate) fn line(frames: f64) {
             EVALUATED_ALL.load(Relaxed)
         );
     }
+    if stretch::on() {
+        let stretched = STRETCHED.swap(0, Relaxed);
+        if stretched > 0 {
+            tracing::info!(
+                "upscale fallback: {:.2} upscalings per frame the plain stretch of the scene ({} windows out of the card's memory so far)",
+                stretched as f64 / frames,
+                OUT_OF_VRAM_SAID.load(Relaxed)
+            );
+        }
+    }
     if plan.framegen {
         tracing::info!(
             "DLSS Frame Generation: {on} presents with it on, {off} off, {shown} frames shown by it (status {:#x}){}",
@@ -2719,5 +2855,45 @@ mod failing_tests {
         assert!(!dlss_failing(89, 89));
         assert!(!dlss_failing(120, 1000));
         assert!(!dlss_failing(500, 600));
+    }
+}
+
+#[cfg(test)]
+mod out_of_vram_tests {
+    use super::{OUT_OF_VRAM_STEP, OUT_OF_VRAM_WINDOW, out_of_vram_next};
+
+    /// Feeds `answers` (true: out of VRAM) from an empty window; the upscalings after which a
+    /// window was full.
+    fn full(answers: impl IntoIterator<Item = bool>) -> Vec<usize> {
+        let mut state = 0;
+        let mut at = Vec::new();
+        for (k, oom) in answers.into_iter().enumerate() {
+            let (next, now) = out_of_vram_next(state, oom);
+            state = next;
+            if now {
+                at.push(k);
+            }
+        }
+        at
+    }
+
+    #[test]
+    fn failures_between_successes_are_counted() {
+        // Every other upscaling out of VRAM: never 30 in a row, 30 within the window; full at
+        // each 30th failure, the window starting again after each.
+        let alternating = (0..OUT_OF_VRAM_WINDOW as usize).map(|k| k % 2 == 0);
+        let first = 2 * (OUT_OF_VRAM_STEP as usize - 1);
+        assert_eq!(full(alternating), vec![first, first + 2 * OUT_OF_VRAM_STEP as usize]);
+    }
+
+    #[test]
+    fn thirty_in_a_row_fill_one_window() {
+        assert_eq!(full(std::iter::repeat_n(true, OUT_OF_VRAM_STEP as usize)), vec![OUT_OF_VRAM_STEP as usize - 1]);
+    }
+
+    #[test]
+    fn rare_failures_never_do() {
+        // One in five: 24 within a window of 120, then the window starts again.
+        assert!(full((0..10 * OUT_OF_VRAM_WINDOW as usize).map(|k| k % 5 == 0)).is_empty());
     }
 }

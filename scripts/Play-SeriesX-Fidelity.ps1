@@ -39,6 +39,9 @@ param(
 
     [switch]$RestoreWave64Shaders,
 
+    # 44 more water programs in the paired form (VICTORY_PAIRED_WATER=1, off by default).
+    [switch]$PairedWater,
+
     [switch]$IgnoreSavedSettings,
 
     [switch]$DryRun
@@ -83,7 +86,6 @@ $switches = @(
     'REFRESH_NAMED=1',
     'FAST_PREP=1',
     'TABLE_MEMO=1',
-    'TABLE_MEMO_SLOTS=1',
     'LIST_HOLD=1',
     'HELPER_PRIORITY=1',
     'JOIN_PARTS=4',
@@ -93,7 +95,7 @@ $switches = @(
     'LATE_WAIT_LISTS=512',
     'SEND_BAR=1',
     'INDIRECT_BATCH=2',
-    'SPLIT_DISPATCH=0',
+    'SPLIT_DISPATCH=1',
     'WIDE_THREADS=5',
     'THIN_THREADS=4',
     'AHEAD_GAP_KB=512',
@@ -108,6 +110,9 @@ if ($OrderedDlssPlanes) {
 }
 if ($RestoreWave64Shaders) {
     $switches += 'WAVE_PAIRS_ONE=1'
+}
+if ($PairedWater) {
+    $switches += 'PAIRED_WATER=1'
 }
 foreach ($setting in $switches) {
     $argsList += @('--set', "VICTORY_$setting")

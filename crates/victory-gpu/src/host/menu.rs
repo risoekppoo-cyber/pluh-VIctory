@@ -347,6 +347,18 @@ const ACTIONS: [&str; 7] = [
     "Close",
 ];
 
+const MODS: usize = ITEMS.len() + ACTIONS.len();
+const MODS_KEYS: &str = "Left / Right: cycle   Enter: hide or show   Esc: back   F1: view game";
+const MODS_HELP: [&str; 3] = [
+    "Cycle through recent direct draws. The selected draw has a black wireframe.",
+    "Press F1 to view the game. Press it again to return to this picker.",
+    "Hidden draws may still cast shadows or appear in reflections.",
+];
+
+fn action_label(pick: usize) -> &'static str {
+    if pick == MODS { "Draw picker" } else { ACTIONS[pick - ITEMS.len()] }
+}
+
 /// The width of the labels' column: the longest label.
 const LABEL: usize = {
     let mut i = 0;
@@ -414,7 +426,7 @@ fn get(var: &str) -> String {
 /// Where the menu saves: the file `VICTORY_MENU_FILE` names (`victory play` sets it); else,
 /// however the game was started (a script, another launcher), the one `victory play` reads at
 /// every start, `victory-settings.txt` in `VICTORY_HOME` or `%LOCALAPPDATA%\victory`.
-fn settings_file() -> Option<std::path::PathBuf> {
+pub(crate) fn settings_file() -> Option<std::path::PathBuf> {
     let set = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
     set("VICTORY_MENU_FILE")
         .or_else(|| set("VICTORY_HOME").map(|home| home.join("victory-settings.txt")))
@@ -863,6 +875,7 @@ pub(super) struct Menu {
     imports: Vec<String>,
     import_at: usize,
     picking: bool,
+    mods: Option<crate::mods::Picker>,
     /// What unset rows show: `None`, what this start does ([`Unset::now`]); tests give their own.
     unset: Option<Unset>,
 }
@@ -898,6 +911,7 @@ impl Menu {
             imports: Vec::new(),
             import_at: 0,
             picking: false,
+            mods: None,
             unset: None,
         }
     }
@@ -918,7 +932,11 @@ impl Menu {
 
     /// The list's rows as shown now ([`rows`]).
     fn rows(&self) -> Vec<Row> {
-        rows(self.series_s())
+        let mut rows = rows(self.series_s());
+        if crate::mods::enabled() {
+            rows.extend([Row::Blank, Row::Heading("Mods"), Row::Pick(MODS)]);
+        }
+        rows
     }
 
     fn unset(&self) -> Unset {
@@ -954,6 +972,7 @@ impl Menu {
             }
             Some(item) if item.var == FRAMEGEN => self.fg_help(item),
             Some(item) => strings(item.help),
+            None if self.at == MODS => strings(&MODS_HELP),
             None => strings(ACTION_HELP[self.at - ITEMS.len()]),
         }
     }
@@ -1027,6 +1046,24 @@ impl Menu {
 
     /// What the panel shows ([`panel::Page`]): the same rows and words as [`Menu::lines`], in mixed case.
     fn page(&self) -> panel::Page {
+        if let Some(picker) = &self.mods {
+            let entries = vec![
+                panel::Entry::Heading("Mods"),
+                panel::Entry::Line {
+                    label: picker.label(),
+                    mark: "",
+                    value: String::new(),
+                    picked: true,
+                },
+            ];
+            return panel::Page {
+                entries,
+                help: strings(&MODS_HELP),
+                note: self.note().map(str::to_owned),
+                keys: MODS_KEYS,
+                repo: REPO,
+            };
+        }
         if self.picking {
             return self.pick_page();
         }
@@ -1040,7 +1077,7 @@ impl Menu {
                 Row::Pick(pick) => {
                     let picked = pick == self.at;
                     let Some(item) = ITEMS.get(pick) else {
-                        return panel::Entry::Line { label: ACTIONS[pick - ITEMS.len()].to_owned(), mark: "", value: String::new(), picked };
+                        return panel::Entry::Line { label: action_label(pick).to_owned(), mark: "", value: String::new(), picked };
                     };
                     let value = &self.values[pick];
                     let mark = match (*value != self.began[pick], live(item)) {
@@ -1058,6 +1095,14 @@ impl Menu {
     }
 
     fn lines(&self) -> Vec<String> {
+        if let Some(picker) = &self.mods {
+            let mut out = vec!["Mods".to_owned(), MODS_KEYS.to_owned(), String::new(), picker.label()];
+            out.resize(4 + ROWS, String::new());
+            out.extend(strings(&MODS_HELP));
+            out.push(self.note.clone());
+            out.push(REPO.to_owned());
+            return out;
+        }
         if self.picking {
             return self.pick_lines();
         }
@@ -1072,7 +1117,7 @@ impl Menu {
                 Row::Blank => String::new(),
                 Row::Pick(pick) => {
                     let cursor = if pick == self.at { '>' } else { ' ' };
-                    if pick < ITEMS.len() { self.item_line(pick, cursor) } else { format!("{cursor} {}", ACTIONS[pick - ITEMS.len()]) }
+                    if pick < ITEMS.len() { self.item_line(pick, cursor) } else { format!("{cursor} {}", action_label(pick)) }
                 }
             };
             out.push(line.chars().take(COLUMNS as usize).collect());
@@ -1133,7 +1178,7 @@ impl Menu {
     /// (headings, blanks and the other console's resolution row are not among
     /// them), round at the ends.
     fn go(&mut self, step: isize) {
-        let total = (ITEMS.len() + ACTIONS.len()) as isize;
+        let total = (MODS + usize::from(crate::mods::enabled())) as isize;
         let series_s = self.series_s();
         loop {
             self.at = (self.at as isize + step).rem_euclid(total) as usize;
@@ -1458,6 +1503,26 @@ impl Menu {
     /// One key pressed (`vk`, a virtual key): what [`Menu::frame`] does with each.
     fn press(&mut self, vk: u16) {
         let open = Self::open();
+        if open && vk != VK_F1 && let Some(picker) = &mut self.mods {
+            self.note.clear();
+            match vk {
+                VK_ESCAPE => {
+                    picker.close();
+                    self.mods = None;
+                }
+                VK_LEFT => picker.step(-1),
+                VK_RIGHT => picker.step(1),
+                VK_RETURN => {
+                    if let Err(error) = picker.toggle() {
+                        tracing::warn!(%error, "mods file could not be saved");
+                        self.note = "Could not save hidden draws. See the runtime log.".to_owned();
+                    }
+                }
+                _ => {}
+            }
+            self.changed = true;
+            return;
+        }
         // Esc in the list of saves goes back to the settings.
         if open && self.picking && vk == VK_ESCAPE {
             self.picking = false;
@@ -1502,6 +1567,7 @@ impl Menu {
             VK_LEFT if self.at < ITEMS.len() => self.change_and_save(self.at, -1),
             VK_RIGHT if self.at < ITEMS.len() => self.change_and_save(self.at, 1),
             VK_RETURN if self.at < ITEMS.len() => self.change_and_save(self.at, 1),
+            VK_RETURN if self.at == MODS => self.mods = Some(crate::mods::Picker::open()),
             VK_RETURN => match self.at - ITEMS.len() {
                 0 => {
                     if self.save() {

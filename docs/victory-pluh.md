@@ -25,6 +25,26 @@ preparation before play starts.
 Every preset uses `victory-pluh-runtime.exe` beside the launcher. The Fidelity
 preset passes its renderer and performance switches to that runtime.
 
+## Draw picker
+
+Set `VICTORY_MODS=1` before launching. In the game, open **F1**, then select **Draw picker** under **Mods**.
+Left and Right cycle through a snapshot of up to 64 recent
+draws and any saved hidden entries. Enter toggles hiding the selected draw
+and saves the change. Press F1 to view the scene with the selection active
+and F1 again to return to the picker. Esc exits the picker and ends the
+highlight. Reopen the picker to collect a fresh snapshot.
+
+Hidden draws are saved in `victory-mods.txt` beside the F1 settings file.
+Set `VICTORY_MODS_FILE` to choose a different path. Keys match the same
+shaders, graphics state, draw arguments and title buffer addresses. A reload,
+LOD change or buffer reallocation can change a key. Instanced draws affect
+the whole batch and objects spread across passes can have several keys.
+
+The picker covers eligible direct triangle draws with colour and depth.
+Indirect and mesh draws are outside its scope. The black wireframe is drawn
+into the first colour target and can be obscured by later passes. Hidden
+draws can still cast shadows or appear in reflections.
+
 ## Runtime changes and credits
 
 This build continues the local Whiplash RTX 5080 fork based on

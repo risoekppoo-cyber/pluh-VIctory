@@ -10,6 +10,10 @@
 //!   have moved them, while the neighbours' blocks there are found in each
 //!   other (a blip while the camera moves).
 //!
+//! With `VICTORY_FRAME_LOG_PICTURE=1` ([`crate::framelog`]) every frame is
+//! watched, and each gets a line in the frame log: its brightness, overall
+//! and on a grid, and what was found around it.
+//!
 //! `VICTORY_POP_FOLDER=<folder>`: the three pictures around a frame with
 //! blips (at most 200 times) are saved there, 640 wide; with
 //! `VICTORY_POP_ALL=1` every frame's is.
@@ -48,6 +52,9 @@ fn asked() -> &'static [(f64, f64)] {
 
 /// Whether frames are watched now.
 pub(crate) fn on() -> bool {
+    if crate::framelog::picture_on() {
+        return true;
+    }
     let asked = asked();
     if asked.is_empty() {
         return false;
@@ -224,6 +231,8 @@ struct Picture {
     phase: usize,
     rgb: Vec<u8>,
     half: Vec<[i16; 3]>,
+    /// Brightness per cell of the frame log's grid ([`grid`]).
+    grid: Vec<f32>,
     /// Per block: how much it differs from the frame before.
     changed: Vec<f32>,
     saved: bool,
@@ -309,6 +318,40 @@ fn save(p: &mut Picture) {
         let _ = std::fs::write(folder.join(format!("{:07}-f{}.png", p.ms, p.frame)), png);
     }
 }
+/// The frame log's grid: so many cells across and down.
+const GRID: (usize, usize) = (8, 6);
+
+/// Brightness (0-255, Rec. 709 weights on the stored values) of each cell of
+/// an 8x6 grid of a small picture, row by row.
+fn grid(rgb: &[u8]) -> Vec<f32> {
+    let (across, down) = GRID;
+    let (w, h) = (WIDE / across, HIGH / down);
+    let mut out = vec![0.0f32; across * down];
+    for (n, cell) in out.iter_mut().enumerate() {
+        let (cx, cy) = (n % across * w, n / across * h);
+        let mut sum = 0.0f64;
+        for y in cy..cy + h {
+            for p in rgb[(y * WIDE + cx) * 3..(y * WIDE + cx + w) * 3].chunks_exact(3) {
+                sum += 0.2126 * f64::from(p[0]) + 0.7152 * f64::from(p[1]) + 0.0722 * f64::from(p[2]);
+            }
+        }
+        *cell = (sum / (w * h) as f64) as f32;
+    }
+    out
+}
+
+/// A frame's brightness pulse: cells of `now` (between `before` and `after`)
+/// that differ from both, the same way, by more than `PULSE`, while the
+/// frames either side agree within a third of that.
+fn pulsed(before: &[f32], now: &[f32], after: &[f32]) -> Vec<usize> {
+    const PULSE: f32 = 3.0;
+    (0..now.len().min(before.len()).min(after.len()))
+        .filter(|&i| {
+            let (a, b) = (now[i] - before[i], now[i] - after[i]);
+            a.abs() > PULSE && b.abs() > PULSE && a.signum() == b.signum() && (after[i] - before[i]).abs() < PULSE / 3.0 * 2.0
+        })
+        .collect()
+}
 
 fn watch(from: &mpsc::Receiver<Job>) {
     let all = std::env::var_os("VICTORY_POP_ALL").is_some_and(|v| v == "1");
@@ -343,13 +386,15 @@ fn watch(from: &mpsc::Receiver<Job>) {
         let changed = last.back().map(|p| differ(&p.rgb, &rgb)).unwrap_or_default();
         let (frame, ms, causes, phase) = (job.frame, job.ms, job.causes, job.phase);
         let half = half(&rgb);
-        last.push_back(Picture { frame, ms, causes, phase, rgb, half, changed, saved: false });
+        let grid = grid(&rgb);
+        last.push_back(Picture { frame, ms, causes, phase, rgb, half, grid, changed, saved: false });
         if all && let Some(p) = last.back_mut() {
             save(p);
         }
         if last.len() > 4 {
             last.pop_front();
         }
+        let mut judged = None;
         if let [first, before, now, after] = last.make_contiguous() {
             let (blips, steps) = judge(&before.rgb, &now.rgb, &after.rgb, &before.changed);
             let side = &mut seen[now.phase];
@@ -361,6 +406,7 @@ fn watch(from: &mpsc::Receiver<Job>) {
             let lone = lone(&before.half, &now.half, &after.half);
             side.lone += lone.len() as u64;
             side.lone_frames += u64::from(!lone.is_empty());
+            judged = Some((now.frame, pulsed(&before.grid, &now.grid, &after.grid), blips, steps, lone.len()));
             if blips > 0 || lone.len() > 1 || steps.is_some_and(|s| s > 0) {
                 let since: Vec<u64> = now.causes.iter().zip(&first.causes).map(|(a, b)| a.saturating_sub(*b)).collect();
                 tracing::info!(
@@ -375,6 +421,24 @@ fn watch(from: &mpsc::Receiver<Job>) {
                 save(now);
                 save(after);
             }
+        }
+        if crate::framelog::picture_on()
+            && let Some(p) = last.back()
+        {
+            let before = last.len().checked_sub(2).and_then(|i| last.get(i));
+            let mean = |g: &[f32]| g.iter().sum::<f32>() / g.len().max(1) as f32;
+            let luma = mean(&p.grid);
+            crate::framelog::picture(&crate::framelog::Picture {
+                frame: p.frame,
+                luma,
+                grid: p.grid.iter().map(|&c| c.round() as u8).collect(),
+                d_luma: before.map(|b| luma - mean(&b.grid)),
+                d_cell: before.map(|b| {
+                    p.grid.iter().zip(&b.grid).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max).round() as u8
+                }),
+                changed: before.map(|_| p.changed.iter().filter(|&&d| d > CHANGED).count()),
+                judged,
+            });
         }
         if crate::host::now_ms().saturating_sub(told) > 5000 {
             told = crate::host::now_ms();
@@ -399,6 +463,18 @@ fn watch(from: &mpsc::Receiver<Job>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cell_brighter_for_one_frame_is_a_pulse() {
+        let flat = grid(&picture(100));
+        assert_eq!(flat.len(), GRID.0 * GRID.1);
+        assert!(flat.iter().all(|&c| (c - 100.0).abs() < 0.01));
+        let mut bright = flat.clone();
+        bright[5] += 20.0;
+        assert_eq!(pulsed(&flat, &bright, &flat), vec![5]);
+        // A change that stays is a step, not a pulse.
+        assert!(pulsed(&flat, &bright, &bright).is_empty());
+    }
 
     fn picture(color: u8) -> Vec<u8> {
         vec![color; WIDE * HIGH * 3]

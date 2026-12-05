@@ -161,6 +161,7 @@ pub mod dxgi;
 mod external;
 pub mod fence;
 pub mod frame;
+mod framelog;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod book;
 #[cfg(windows)]
@@ -184,6 +185,8 @@ mod port_journal;
 #[cfg(windows)]
 mod land;
 pub mod list;
+#[cfg(windows)]
+mod mods;
 pub mod object;
 #[cfg(windows)]
 mod pass_events;

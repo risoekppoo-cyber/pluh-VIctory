@@ -888,7 +888,12 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
             staging.expected.store(there, Relaxed);
         }
         let on_demand = if staging.on_demand { crate::resource::host_tiled(resource) } else { None };
-        list.defer_prelude_upload(PreludeUpload { staging, copy, on_demand });
+        list.defer_prelude_upload(PreludeUpload {
+            staging,
+            copy,
+            on_demand,
+            resource: resource as usize,
+        });
         return;
     }
     // The host texture has the staging buffer's contents: only the check
@@ -991,6 +996,25 @@ pub(crate) struct PreludeUpload {
     staging: Arc<Staging>,
     pub(crate) copy: Arc<crate::resource::HostTexture>,
     on_demand: Option<crate::resource::OnDemand>,
+    /// The title's texture, for [`prelude_recheck`].
+    resource: usize,
+}
+
+/// Whether a prelude upload is left out at submission when the host wrote the texture after the
+/// list that samples it was recorded (`VICTORY_PRELUDE_RECHECK=1`; off: only [`upload_from`]
+/// checks, when the list is recorded). With lists recorded on several threads, a list sampling a
+/// texture can be recorded just before the list whose copy writes it and be submitted after it:
+/// its prelude then copied stale title memory over the host's contents for good (a baked skin
+/// drawn as coloured specks). Ported from skornuta/victory-stas e3e137f.
+fn prelude_recheck() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_PRELUDE_RECHECK"))
+}
+
+/// Whether [`PreludeUpload::finish_refresh`] leaves out the upload of `resource`: with
+/// `recheck` ([`prelude_recheck`]), if the host has written it ([`host_wrote`]).
+fn prelude_left_out(recheck: bool, resource: usize) -> bool {
+    recheck && host_wrote(resource)
 }
 
 impl PreludeUpload {
@@ -1005,6 +1029,18 @@ impl PreludeUpload {
     /// list's own upload noted when it was recorded.
     pub(crate) fn finish_refresh(&self) -> Option<bool> {
         use std::sync::atomic::Ordering::Relaxed;
+        if prelude_left_out(prelude_recheck(), self.resource) {
+            static SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = SKIPPED.fetch_add(1, Relaxed) + 1;
+            if n <= 8 || n.is_power_of_two() {
+                tracing::warn!(
+                    n,
+                    resource = format_args!("{:#x}", self.resource),
+                    "prelude upload left out: the host wrote the texture after the list that samples it was recorded"
+                );
+            }
+            return None;
+        }
         let Some(first_upload) = claim_upload(&self.staging.uploaded, &self.staging.dirty) else {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexSkipped, 1);
@@ -2708,6 +2744,21 @@ mod prelude_upload_tests {
             }
             assert_eq!(shown[slot], picture, "slot {slot} shows picture {} instead of {picture}", shown[slot]);
         }
+    }
+
+    /// `VICTORY_PRELUDE_RECHECK`: a texture the host wrote after its list was recorded is left
+    /// out, only with the switch; one it did not write never is.
+    #[test]
+    fn prelude_recheck_leaves_out_only_host_written_textures() {
+        use super::{HOST_WRITTEN, prelude_left_out};
+        let (written, other) = (0x7fff_dead_0010_usize, 0x7fff_dead_0020_usize);
+        assert!(!prelude_left_out(true, written));
+        HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(written);
+        assert!(prelude_left_out(true, written));
+        assert!(!prelude_left_out(false, written), "off: as before");
+        assert!(!prelude_left_out(true, other));
+        super::forget(written);
+        assert!(!prelude_left_out(true, written));
     }
 }
 

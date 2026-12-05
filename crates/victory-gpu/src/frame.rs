@@ -171,15 +171,44 @@ fn next_tick(kind: u32) -> (u64, Duration) {
         let tick = last(kind).load(Ordering::Relaxed) + 1;
         return (tick, Duration::ZERO);
     }
-    let elapsed = c.start.elapsed().as_nanos();
+    tick_after(c, c.start.elapsed(), last(kind).load(Ordering::Relaxed))
+}
+
+/// The tick after `elapsed` since `c.start` and after `last`, and how long until it.
+fn tick_after(c: &Clock, elapsed: Duration, last: u64) -> (u64, Duration) {
+    let elapsed = elapsed.as_nanos();
     let interval = c.interval.as_nanos().max(1);
-    let tick =
-        (c.first + (elapsed / interval + 1) as u64).max(last(kind).load(Ordering::Relaxed) + 1);
+    let tick = (c.first + (elapsed / interval + 1) as u64).max(last + 1);
     let at = u128::from(tick - c.first) * interval;
     (
         tick,
         Duration::from_nanos(at.saturating_sub(elapsed) as u64),
     )
+}
+
+/// `VICTORY_PACE_STEADY=1` (default off): a wait that finds its tick already
+/// passed (the frame took longer than an interval) starts the ticks again
+/// from now, so the next frame gets a whole interval. Without it ticks stay
+/// on the first grid: after a 45 ms frame at 30 a second the next began 21 ms
+/// later, an uneven 45/21 beat seen as microstutter at "30 fps".
+fn steady() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PACE_STEADY").is_some_and(|v| v == "1"))
+}
+
+/// (`VICTORY_PACE_STEADY`) Ticks from now on: `tick` now, the next one an
+/// interval later.
+fn restart_from(tick: u64) {
+    if let Some(c) = clock().as_mut()
+        && !c.interval.is_zero()
+    {
+        restarted(c, Instant::now(), tick);
+    }
+}
+
+fn restarted(c: &mut Clock, now: Instant, tick: u64) {
+    c.start = now;
+    c.first = tick;
 }
 
 /// Device method: blocks until the next tick (or the time-out); an origin
@@ -210,8 +239,15 @@ pub(crate) extern "system" fn wait(
     {
         tick -= 1;
         wait = Duration::ZERO;
+        crate::framelog::ev(crate::framelog::E::LateWait, 1);
+        if steady() {
+            restart_from(tick);
+            crate::framelog::ev(crate::framelog::E::PaceRestart, 1);
+        }
     }
     let _called = crate::timeline::span("the title's frame wait");
+    crate::framelog::ev(crate::framelog::E::Waits, 1);
+    crate::framelog::ev(crate::framelog::E::WaitUs, wait.min(limit).as_micros() as u64);
     let hr = if wait > limit {
         std::thread::sleep(limit);
         TIMEOUT
@@ -355,6 +391,24 @@ mod tests {
         assert_eq!(parse_ms("1001"), None);
         assert_eq!(parse_ms("NaN"), None);
         assert_eq!(parse_ms("fast"), None);
+    }
+
+    /// `VICTORY_PACE_STEADY`: after a late frame the next tick is a whole
+    /// interval away, not the rest of the old grid's.
+    #[test]
+    fn steady_pacing_gives_a_late_frame_s_successor_a_whole_interval() {
+        let interval = Duration::from_micros(33_333);
+        let start = Instant::now();
+        let mut c = Clock { start, interval, first: 0 };
+        // 45 ms in: the grid's next tick (2) is 21.7 ms away.
+        let late = Duration::from_millis(45);
+        let (tick, wait) = tick_after(&c, late, 1);
+        assert_eq!(tick, 2);
+        assert_eq!(wait, Duration::from_micros(66_666) - late);
+        // Restarted on the passed tick at that moment: a whole interval.
+        restarted(&mut c, start + late, 1);
+        let (tick, wait) = tick_after(&c, Duration::ZERO, 1);
+        assert_eq!((tick, wait), (2, interval));
     }
 
     #[test]

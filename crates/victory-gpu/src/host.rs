@@ -4026,8 +4026,8 @@ fn ecl_join_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_ECL_JOIN").is_some_and(|v| v == "1"))
 }
 
-/// (`VICTORY_ASYNC_SEND=1`, default OFF) Offloads `late` `ExecuteCommandLists`
-/// + `Signal` + `card_sent` + post-submit Class-2 promotion to a dedicated
+/// (`VICTORY_ASYNC_SEND=1`, default OFF) Offloads `late` `ExecuteCommandLists`,
+/// `Signal`, `card_sent` and post-submit Class-2 promotion to a dedicated
 /// single-thread FIFO sender (`victory-queue-send`) so WDDM submission overhead
 /// (~1.8 ms/frame) overlaps with the next submission's CPU preparation.
 fn async_send_on() -> bool {
@@ -6983,6 +6983,7 @@ mod card_sender_tests;
 mod caption;
 mod font;
 mod menu;
+pub(crate) use menu::settings_file;
 #[cfg(test)]
 mod order_tests;
 mod panel;
@@ -9856,6 +9857,14 @@ impl Host {
         };
         stage.next("submit: waiting for flights it reads from");
         let mut waited_for_flights = false;
+        // The card took steps, and a copy at its place needs flights' bytes all the same: only
+        // until those flights have landed (`VICTORY_PLACED_WAIT=1`).
+        if let Some(taken) = &own
+            && !taken.placed_wait().is_empty()
+        {
+            card_steps::wait_for_placed(taken.placed_wait());
+            waited_for_flights = true;
+        }
         if !late {
             self.settle(&mut submitted, WHY_SYNC);
         } else if own.is_none()
@@ -9969,6 +9978,12 @@ impl Host {
                 if waited_for_flights {
                     // Flights landed while waiting, copying shader writes into
                     // title memory; re-run `ask_once` over the current ranges.
+                    // (The card's list is among them only with `VICTORY_PLACED_WAIT=1`.)
+                    if let Some(own) = &own {
+                        let mut extra = Vec::new();
+                        batch.merge_own_list(own.list(), &mut extra);
+                        batch.ranges.extend_from_slice(&extra);
+                    }
                     crate::watch::ask_once(&batch.ranges);
                     split.part(0);
                 } else {
@@ -10215,10 +10230,11 @@ impl Host {
         }
         // Not going through the sender after all: recorded here, now, before
         // anything can move the slots.
-        if !sender_ok && let Some(frozen) = frozen.take() {
-            if let Err(e) = frozen.record_into(self, &mut lists) {
-                fail(format_args!("{e}"));
-            }
+        if !sender_ok
+            && let Some(frozen) = frozen.take()
+            && let Err(e) = frozen.record_into(self, &mut lists)
+        {
+            fail(format_args!("{e}"));
         }
         split.part(4);
         stage.next("submit: waiting for the heaps' records");
@@ -13019,10 +13035,11 @@ impl HostList {
                     }
                     (started, len)
                 }
-                &Step::Fill(dst, src, len, _, _) => {
+                &Step::Fill(dst, src, len, _, _declared) => {
                     #[cfg(feature = "diagnostics")]
                     {
                         copies += 1;
+                        crate::capture::probe_fill(src, _declared);
                     }
                     if wide_fills() {
                         batch.fills.push((dst, src, len));
@@ -16406,9 +16423,25 @@ impl Host {
             } else {
                 crate::capture::probe(&self.device, list, texture)
             };
+            // (With two planes composed, the composite is what is read.)
             #[cfg(feature = "diagnostics")]
             let watched = if composed {
-                None
+                if crate::popwatch::on() {
+                    list.ResourceBarrier(&[transition(
+                        &back,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    )]);
+                    let taken = crate::popwatch::take(&self.device, list, &back);
+                    list.ResourceBarrier(&[transition(
+                        &back,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                    )]);
+                    taken
+                } else {
+                    None
+                }
             } else {
                 crate::popwatch::take(&self.device, list, texture)
             };

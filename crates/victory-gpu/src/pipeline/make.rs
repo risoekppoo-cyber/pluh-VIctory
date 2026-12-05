@@ -121,6 +121,25 @@ fn water_light_left_out(shaders: &[Arc<Shader>]) -> bool {
     water_light_left_out_here() && shaders.iter().any(|s| WATER_LIGHT.contains(&s.hash.as_str()))
 }
 
+/// The title's motion-blur downsample (`CS_MotionBlurDownSampleWithVBD`): left out, no tile
+/// is classified as moving and nothing is blurred, while the motion vectors DLSS reads stay.
+/// From voidopcode/vilocity a0aa988 (docs/progress.md), which left out the other blur programs
+/// in turn: `CS_GenBlurArgs` turned a shirt black and `CS_MainBlur` left tiles of old frames.
+const MOTION_BLUR: &str = "51e19585b4753814";
+
+/// Whether this start leaves the title's motion blur out ([`MOTION_BLUR`]): off unless
+/// `VICTORY_NO_MOTION_BLUR=1`.
+fn motion_blur_left_out_here() -> bool {
+    static ASKED: OnceLock<bool> = OnceLock::new();
+    *ASKED.get_or_init(|| std::env::var_os("VICTORY_NO_MOTION_BLUR").is_some_and(|v| v == "1"))
+}
+
+/// Whether `shaders` are the motion-blur downsample, by its hash or its program's name.
+fn is_motion_blur(shaders: &[Arc<Shader>]) -> bool {
+    shaders.iter().any(|s| s.hash == MOTION_BLUR)
+        || named(shaders, b"CS_MotionBlurDownSampleWithVBD")
+}
+
 /// Whether this start leaves the ray-tracing resolve out (the F1 menu asks too).
 pub(super) fn rt_resolve_left_out() -> bool {
     static SKIP_RT_RESOLVE: OnceLock<bool> = OnceLock::new();
@@ -141,6 +160,9 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     }
     if water_light_left_out(shaders) {
         return Some("the water's tiled light on a host of 32-lane waves, left out (VICTORY_WATER_LIGHT=0)");
+    }
+    if motion_blur_left_out_here() && is_motion_blur(shaders) {
+        return Some("the title's motion-blur downsample, left out (VICTORY_NO_MOTION_BLUR=1)");
     }
     if rt_resolve_left_out() && named(shaders, b"CS_RaytracingResolve") {
         return Some("shades ray-tracing hits without BVH, left out");
@@ -1913,6 +1935,27 @@ mod tests {
         ]));
         assert!(!is_bake(&with("vertex", "00000000000000a1")));
         assert!(!is_bake(&[]));
+    }
+
+    /// `VICTORY_NO_MOTION_BLUR` names the motion-blur downsample by its hash or its name, and
+    /// nothing else.
+    #[test]
+    fn the_motion_blur_downsample_is_known_by_hash_or_name() {
+        use super::super::named_shader;
+        assert!(is_motion_blur(&[named_shader("compute", MOTION_BLUR)]));
+        let by_name = Arc::new(Shader {
+            stage: "compute",
+            hash: "00000000000000c1".to_owned(),
+            container: b"..motion_blur:CS_MotionBlurDownSampleWithVBD_1234abcd_Wrapped..".to_vec(),
+            ambient: None,
+            translated: OnceLock::new(),
+        });
+        assert!(is_motion_blur(&[by_name]));
+        assert!(!is_motion_blur(&[named_shader(
+            "compute",
+            "00000000000000c1"
+        )]));
+        assert!(!is_motion_blur(&[]));
     }
 
     #[test]

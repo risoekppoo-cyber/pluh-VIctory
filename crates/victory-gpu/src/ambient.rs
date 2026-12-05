@@ -89,10 +89,19 @@ pub(crate) enum Role {
     /// Resolves the traced reflections (`CS_TemporalResolve2_Opaque`,
     /// `CS_TemporalResolve1_Alpha`).
     Reflect,
+    /// Filters the light transparent surfaces and particles get, a volume
+    /// before the eye (`CS_SpatialFilterAlpha`, the last program that writes
+    /// it): only with `VICTORY_PARTICLE_LIGHT_CLAMP` ([`particle_light`]).
+    ParticleLight,
 }
 
 /// The program's part in this, by its name in the container.
 pub(crate) fn role(container: &[u8]) -> Option<Role> {
+    role_with(container, particle_light() > 0.0)
+}
+
+/// [`role`], with [`Role::ParticleLight`] given only when `particle_light` is on.
+fn role_with(container: &[u8], particle_light: bool) -> Option<Role> {
     let has = |name: &[u8]| container.windows(name.len()).any(|w| w == name);
     if has(b"CS_TemporalResolve2_Opaque") || has(b"CS_TemporalResolve1_Alpha") {
         Some(Role::Reflect)
@@ -102,6 +111,8 @@ pub(crate) fn role(container: &[u8]) -> Option<Role> {
         Some(Role::Radiance)
     } else if has(b"CS_AccumulateLocalLightInscatteringVolume") {
         Some(Role::Air)
+    } else if particle_light && has(b"CS_SpatialFilterAlpha") {
+        Some(Role::ParticleLight)
     } else if is_miss(container) {
         Some(Role::Miss)
     } else {
@@ -125,6 +136,9 @@ pub(crate) const DEPTH: (u8, u32) = (0, 464);
 pub(crate) const RADIANCE: (u8, u32) = (1, 16);
 /// Where the light the air scatters is.
 pub(crate) const AIR: (u8, u32) = (1, 32);
+/// Where `CS_SpatialFilterAlpha` writes the light of transparent surfaces and
+/// particles (a volume of R11G11B10; [`Role::ParticleLight`]).
+pub(crate) const PARTICLE_LIGHT: (u8, u32) = (1, 24);
 /// Where the miss program writes the reflected light (R11G11B10, half the
 /// picture's size) and where it reads the depth it is given (a 32-bit depth
 /// of the picture's size).
@@ -591,6 +605,43 @@ fn air() -> f32 {
         let set = std::env::var("VICTORY_AMBIENT_AIR").unwrap_or_default();
         set.trim().parse().ok().filter(|v: &f32| v.is_finite() && *v > 0.0).unwrap_or(0.0)
     })
+}
+
+/// The most light transparent surfaces and particles get from their volume,
+/// as a multiple of the light around (`VICTORY_PARTICLE_LIGHT_CLAMP=<multiple>`;
+/// unset or 0: what the title has, off; [`Role::ParticleLight`]). From
+/// lobomfz/VIctory-xmem e5a0032 (there `VICTORY_AMBIENT_ALPHA`, on at 1).
+///
+/// The title keeps that light in a volume before the eye (32x16 cells, 64
+/// deep) from rays of its own (`CS_GatherAlphaVBuffer`, `CS_ShadeAlpha`, then
+/// a variance and a spatial filter). Without the structures its rays find the
+/// sky from everywhere, and the dust and smoke in a room's air are lit as
+/// under the open sky: white specks and a pale veil over the picture. Bounded
+/// by the air's pass, right after the program that writes it, as the stand-in
+/// for the indirect light runs (`VICTORY_AMBIENT`).
+fn particle_light() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| {
+        particle_light_from(&std::env::var("VICTORY_PARTICLE_LIGHT_CLAMP").unwrap_or_default())
+    })
+}
+
+/// [`particle_light`] from its setting: a finite multiple over 0, else 0 (off).
+fn particle_light_from(set: &str) -> f32 {
+    set.trim()
+        .parse()
+        .ok()
+        .filter(|v: &f32| v.is_finite() && *v > 0.0)
+        .unwrap_or(0.0)
+}
+
+/// The bound the air's pass gives `role`'s volume: [`particle_light`] or [`air`].
+fn volume_bound(role: Role) -> f32 {
+    if role == Role::ParticleLight {
+        particle_light()
+    } else {
+        air()
+    }
 }
 
 /// Strength and radius of the creases' shade.
@@ -2264,7 +2315,7 @@ pub(crate) fn after_ours(list: &HostList, role: Role, shader: &str, views: &Ours
     if role != Role::Radiance && constant == 0.0 && !OURS_KEPT.load(Ordering::Relaxed) {
         return false;
     }
-    if role == Role::Air && air() == 0.0 {
+    if matches!(role, Role::Air | Role::ParticleLight) && volume_bound(role) == 0.0 {
         return false;
     }
     if role == Role::Reflect && reflect() == 0.0 {
@@ -2295,7 +2346,7 @@ pub(crate) fn after_ours(list: &HostList, role: Role, shader: &str, views: &Ours
         _ => most(),
     };
     words[9] = cap.to_bits();
-    words[10] = air().to_bits();
+    words[10] = volume_bound(role).to_bits();
     words[11] = local().to_bits();
     words[12] = settle().map_or(0.0, |s| s.jump).to_bits();
     words[13] = settle().map_or(0.0, |s| s.fresh).to_bits();
@@ -2337,7 +2388,7 @@ pub(crate) fn after_ours(list: &HostList, role: Role, shader: &str, views: &Ours
                 run(&pass.mean, 1, 1, 1);
                 OURS_KEPT.store(true, Ordering::Relaxed);
             }
-            Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
+            Role::Air | Role::ParticleLight => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
             Role::Reflect => {
                 let [w, h] = views.size;
                 if let Some((_, packed)) = views.color {
@@ -2421,7 +2472,9 @@ pub(crate) fn after_p26_color(
         }
         return false;
     }
-    if role == Role::Air && (constant > 0.0 || air() == 0.0) {
+    if matches!(role, Role::Air | Role::ParticleLight)
+        && (constant > 0.0 || volume_bound(role) == 0.0)
+    {
         return false;
     }
     static SAID: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
@@ -2454,7 +2507,7 @@ pub(crate) fn after_p26_color(
         _ => most(),
     }
     .to_bits();
-    words[10] = air().to_bits();
+    words[10] = volume_bound(role).to_bits();
     words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
     // With the dither moving, the frame (its low bits: the shader takes it
     // modulo 64); without (nor the title's camera), the base's 12 constants
@@ -2555,7 +2608,7 @@ fn record_color(
                 run("ours: ambient keep", &pass.keep, 8, 9, 1);
                 run("ours: ambient mean", &pass.mean, 1, 1, 1);
             }
-            Role::Air => run(
+            Role::Air | Role::ParticleLight => run(
                 "ours: ambient clear_air",
                 &pass.air,
                 views.size[0].div_ceil(8),
@@ -2804,7 +2857,7 @@ pub(crate) mod views {
     #[derive(Default)]
     pub(crate) struct Seen {
         sets: HashSet<(String, Vec<String>)>,
-        per_role: [usize; 5],
+        per_role: [usize; 6],
     }
 
     impl Seen {
@@ -3781,6 +3834,32 @@ mod tests {
         assert_eq!(role(b"..CS_RayMiss_de6b91a6_Wrapped.."), Some(Role::Miss));
         assert_eq!(role(b"..CS_RayMiss_Volumetrics_3c5d8c00_Wrapped.."), None);
         assert_eq!(role(b"..CS_ScreenProbe_RayMiss_80a88544_Wrapped.."), None);
+    }
+
+    /// `CS_SpatialFilterAlpha` is bounded only with `VICTORY_PARTICLE_LIGHT_CLAMP`; off, no
+    /// role, as before.
+    #[test]
+    fn particle_light_is_a_role_only_with_its_switch() {
+        let filter = b"..indirect_light_probes:CS_SpatialFilterAlpha_08e7839f_Wrapped..";
+        assert_eq!(role_with(filter, false), None);
+        assert_eq!(role_with(filter, true), Some(Role::ParticleLight));
+        assert_eq!(
+            role_with(b"..CS_VarianceFilterAlpha_b92710bc_Wrapped..", true),
+            None
+        );
+        assert_eq!(
+            role_with(b"CS_AccumulateLocalLightInscatteringVolume_7e2f5eef", true),
+            Some(Role::Air)
+        );
+        assert_eq!(particle_light_from(""), 0.0);
+        assert_eq!(particle_light_from("0"), 0.0);
+        assert_eq!(particle_light_from("-1"), 0.0);
+        assert_eq!(particle_light_from("nan"), 0.0);
+        assert_eq!(particle_light_from("inf"), 0.0);
+        assert_eq!(particle_light_from("off"), 0.0);
+        assert_eq!(particle_light_from(" 1 "), 1.0);
+        assert_eq!(particle_light_from("0.75"), 0.75);
+        assert_eq!(volume_bound(Role::Air), air());
     }
 
     /// The keep and raise as they act on the light, frame after frame, for

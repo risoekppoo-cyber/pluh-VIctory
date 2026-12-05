@@ -206,6 +206,26 @@ fn pixel_form_with(p: ir::Program, stage: HwStage, on: bool) -> ir::Program {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// [`wave32_pixel_lanes`] for the tests of one thread.
+    static WAVE32_PIXEL_LANES_FOR_TESTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether a wave32 pixel (or vertex) program's own lane number (`v_mbcnt` of all lanes) is
+/// taken in the console's wave, 0 to 31, where the host runs it in waves of 64, and its ballots
+/// read by `v_mbcnt` count the host's whole wave (`lower.rs`); off unless
+/// `VICTORY_WAVE32_PIXEL_LANES=1`. From lobomfz/VIctory-xmem e5243e4 (the window glass's blinking
+/// light-grid bands), its lane numbering only. Part of the translation: the shader cache keys on it.
+pub fn wave32_pixel_lanes() -> bool {
+    #[cfg(test)]
+    if let Some(on) = WAVE32_PIXEL_LANES_FOR_TESTS.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE32_PIXEL_LANES").is_some_and(|v| v == "1"))
+}
+
 /// Whether a pixel shader's helper lane reads its own value where the console reads the first
 /// lane's (`lower.rs` `first_lane`); on unless `VICTORY_HELPER_OWN=0`. Part of the translation:
 /// the shader cache keys on it.
@@ -3139,6 +3159,122 @@ mod tests {
                 patches: vec![],
             },
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        }
+    }
+
+    /// A wave32 pixel program that exports its lane number from `v_mbcnt_lo` and `v_mbcnt_hi` of
+    /// all lanes (x and y) and 1.0, translated with `VICTORY_WAVE32_PIXEL_LANES` `on` or off.
+    fn wave32_lane_numbers(on: bool) -> HostShader {
+        let words = [
+            0xD765_0004,
+            0x0201_00C1, // v_mbcnt_lo_u32_b32 v4, -1, 0
+            0xD766_0005,
+            0x0202_08C1, // v_mbcnt_hi_u32_b32 v5, -1, v4
+            0x7E08_0D04, // v_cvt_f32_u32 v4, v4
+            0x7E0A_0D05, // v_cvt_f32_u32 v5, v5
+            0x7E0C_02F2, // v_mov_b32 v6, 1.0
+            0xF800_180F,
+            0x0606_0504, // exp mrt0 v4, v5, v6, v6 done vm
+            0xBF81_0000, // s_endpgm
+        ];
+        let mut native = emit_native(&words, 1 << 1 | 1 << 8 | 1 << 9);
+        native.vgprs = 16;
+        let system = |name: &str, kind, interp, usage| SigElement {
+            name: name.into(),
+            index: 0,
+            kind,
+            comp: 9,
+            interp,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage,
+            half: false,
+        };
+        let isg1 = container::signature(&[system("SV_Position", 3, 4, 3)], true);
+        let osg1 = container::signature(&[system("SV_Target", 16, 0, 15)], false);
+        let bytes = crate::dxbc::build(&[(FourCC::ISG1, &isg1), (FourCC::OSG1, &osg1)]);
+        let c = Container::parse(&bytes).unwrap();
+        let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        WAVE32_PIXEL_LANES_FOR_TESTS.with(|c| c.set(Some(on)));
+        let ps = emit(&c, &native, &p, &st, &io, &res);
+        WAVE32_PIXEL_LANES_FOR_TESTS.with(|c| c.set(None));
+        ps.unwrap()
+    }
+
+    /// `VICTORY_WAVE32_PIXEL_LANES` changes a wave32 pixel program's lane numbers, and only with
+    /// the switch on; off, the translation is the one without the switch.
+    #[test]
+    fn wave32_pixel_lanes_change_the_translation_only_when_on() {
+        let off = wave32_lane_numbers(false).dxil;
+        assert_eq!(
+            off,
+            wave32_lane_numbers(false).dxil,
+            "the same translation twice"
+        );
+        assert_ne!(
+            off,
+            wave32_lane_numbers(true).dxil,
+            "lane numbers taken in the console's wave"
+        );
+        let on = wave32_lane_numbers(true);
+        if let Some(path) = super::validator::Validator::default_path() {
+            let mut v = super::validator::Validator::load(Some(&path)).unwrap();
+            v.validate(&mut on.dxil.clone()).unwrap();
+        }
+    }
+
+    /// With `VICTORY_WAVE32_PIXEL_LANES`, a wave32 pixel program's own lane number is 0 to 31
+    /// also where the host runs it in waves of 64, the high half adding nothing; off, lanes of
+    /// the upper half of such a wave may say 32 or more, as before. (The window glass dithers
+    /// with it: lobomfz/VIctory-xmem e5243e4.)
+    #[test]
+    #[cfg(windows)]
+    fn a_wave32_pixel_lane_number_stays_below_32_with_the_switch() {
+        use super::host::{Draw, Host, Root};
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_SHADER_VISIBILITY_MESH, D3D12_SHADER_VISIBILITY_PIXEL,
+        };
+        let ps = wave32_lane_numbers(true);
+        let ms = triangle_mesh(TRIANGLE).unwrap();
+        let _one = super::valu_tests::ONE_AT_A_TIME
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for (label, warp) in [("hardware", false), ("warp", true)] {
+            let Ok(host) = Host::new(warp) else {
+                continue;
+            };
+            let Ok(root) = host.root_signature_for(&[
+                (&ms, D3D12_SHADER_VISIBILITY_MESH),
+                (&ps, D3D12_SHADER_VISIBILITY_PIXEL),
+            ]) else {
+                continue;
+            };
+            let Ok(pso) = host.mesh_pipeline_with(&root, &ms.dxil, &ps.dxil) else {
+                eprintln!("no mesh pipeline on {label}; skipped");
+                continue;
+            };
+            let frame = Draw {
+                roots: vec![(0, Root::Constants(vec![0])), (1, Root::Constants(vec![0]))],
+                textures: &[],
+                samplers: &[],
+                vertices: &[],
+                stride: 0,
+                size: (64, 64),
+                mesh_groups: 1,
+            };
+            let texels = host
+                .draw(&root, &pso, &frame)
+                .unwrap_or_else(|e| panic!("{label}: draw: {e}"));
+            let lit: Vec<_> = texels.iter().filter(|t| t[2] != 0.0).collect();
+            assert!(!lit.is_empty(), "{label}: nothing drawn");
+            for t in lit {
+                assert_eq!(t[0], t[1], "{label}: the high half adds nothing");
+                assert!(t[0] < 32.0, "{label}: lane number {}", t[0]);
+            }
         }
     }
 

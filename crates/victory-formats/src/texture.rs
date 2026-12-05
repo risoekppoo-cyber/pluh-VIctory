@@ -206,7 +206,7 @@ const fn render_axis(bits: [u16; 8]) -> [u16; 256] {
 }
 
 impl RenderPipeConfig {
-    fn offset(self, x: usize, y: usize) -> usize {
+    fn axes(self) -> &'static [[u16; 256]; 2] {
         static S: [[u16; 256]; 2] = [
             render_axis([4, 8, 0x40, 0x800, 0x200, 0x2400, 0x4100, 0x8000]),
             render_axis([0x10, 0x20, 0x80, 0x1000, 0x300, 0x400, 0x8100, 0x4000]),
@@ -215,13 +215,53 @@ impl RenderPipeConfig {
             render_axis([4, 8, 0x40, 0x2000, 0x200, 0x800, 0x1400, 0x8100]),
             render_axis([0x10, 0x20, 0x80, 0x4000, 0x300, 0x400, 0x8800, 0x100]),
         ];
-        let axes = match self {
+        match self {
             Self::Pipes8Packers4 => &S,
             Self::Pipes32Packers8 => &X,
-        };
-        let block = (y / 128) * 2 + x / 128;
-        block * 65536 + usize::from(axes[0][x] ^ axes[1][y])
+        }
     }
+
+    fn offset(self, x: usize, y: usize) -> usize {
+        let [columns, rows] = self.axes();
+        let block = (y / 128) * 2 + x / 128;
+        block * 65536 + usize::from(columns[x] ^ rows[y])
+    }
+
+    fn copy_plane<const DETILE: bool>(self, src: &[u8], dst: &mut [u8], row_pitch: usize) {
+        // Each half-row lies in one 64 KiB block, and X0 and X1 address
+        // four adjacent dwords. Work in 16-byte runs within that block.
+        let [columns, rows] = self.axes();
+        for (y, &row_bits) in rows.iter().enumerate() {
+            for (half, columns) in columns.chunks_exact(128).enumerate() {
+                let block = ((y / 128) * 2 + half) * 65536;
+                let row = y * row_pitch + half * 512;
+                let runs = columns
+                    .iter()
+                    .step_by(4)
+                    .map(|&column_bits| usize::from(column_bits ^ row_bits) / 16);
+                if DETILE {
+                    let (tiled, _) = src[block..][..65536].as_chunks::<16>();
+                    let (linear, _) = dst[row..][..512].as_chunks_mut::<16>();
+                    for (out, run) in linear.iter_mut().zip(runs) {
+                        *out = tiled[run];
+                    }
+                } else {
+                    let (tiled, _) = dst[block..][..65536].as_chunks_mut::<16>();
+                    let (linear, _) = src[row..][..512].as_chunks::<16>();
+                    for (input, run) in linear.iter().zip(runs) {
+                        tiled[run] = *input;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `VICTORY_WATER_BLOCK_COPY=1` copies the supported water plane by block
+/// and half-row, reusing the row's XOR bits for all runs. Off by default.
+fn water_block_copy() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("VICTORY_WATER_BLOCK_COPY").is_some_and(|v| v == "1"))
 }
 
 type SwizzlePattern = [Vec<u32>; 3];
@@ -777,6 +817,10 @@ impl Layout {
             return Err(Error::TooSmall);
         }
         if let Some(config) = self.render_xor {
+            if water_block_copy() {
+                config.copy_plane::<DETILE>(src, dst, row_pitch);
+                return Ok(());
+            }
             for y in 0..256 {
                 // X0 and X1 select adjacent dwords in both equations.
                 for x in (0..256).step_by(4) {
@@ -1232,6 +1276,13 @@ mod tests {
             }
             let mut round_trip = vec![0xfe; linear.len()];
             layout.detile(&tiled, 0, 0, &mut round_trip, pitch, 256 * pitch).unwrap();
+            assert_eq!(round_trip, linear);
+
+            let mut blocked = vec![0xbc; tiled.len()];
+            cfg.copy_plane::<false>(&linear, &mut blocked, pitch);
+            assert_eq!(blocked, tiled);
+            round_trip.fill(0xfe);
+            cfg.copy_plane::<true>(&blocked, &mut round_trip, pitch);
             assert_eq!(round_trip, linear);
         }
     }

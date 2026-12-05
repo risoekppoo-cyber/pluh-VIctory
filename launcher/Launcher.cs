@@ -17,14 +17,18 @@ internal sealed class Launcher : Form
     const string FidelityPreset = "Fidelity   /   1080p";
     // From the RTX 5080 Series S exp30 profile, plus the two fidelity switches. JOIN_PARTS=8 /
     // JOIN_LISTS=64 improved median FPS in two workload-matched runs. DLSS uses preset K.
+    // TABLE_MEMO_SLOTS is left out: it made whole frames flicker darker for a frame (lighting) and
+    // textures blip, with no frame-time gain (docs/findings.md).
+    // SPLIT_DISPATCH=1: at a 2560x1440 scene a lighting pass asks for more than 65,535 groups,
+    // which the card cuts off (a garbage band at the bottom and blue patches; docs/findings.md).
     static readonly string[] FidelitySwitches = {
         "D3D12_DRED=light", "WINDOWS_BAR_MB=1024", "FRONT_FAST=1", "BAR_POOL_FIT=1",
         "NOTES_QUICK=1", "PLUH_COMPARE_BATCH=1", "RESIDENCY_POOL=1", "HEAP_SYNC_FAST=1",
         "SUBMIT_FAST=1", "WC_NO_BACK=1", "WC_NO_BACK_MIN_KB=64", "REFRESH_NAMED=1",
-        "FAST_PREP=1", "TABLE_MEMO=1", "TABLE_MEMO_SLOTS=1", "LIST_HOLD=1",
+        "FAST_PREP=1", "TABLE_MEMO=1", "LIST_HOLD=1",
         "HELPER_PRIORITY=1", "JOIN_PARTS=8", "JOIN_LISTS=64", "DLSS_PRESET=k", "PLACED_ORDER=1",
         "PLACED_READS=1", "LATE_WAIT_LISTS=512", "SEND_BAR=1", "INDIRECT_BATCH=2",
-        "SPLIT_DISPATCH=0", "WIDE_THREADS=5", "THIN_THREADS=4", "AHEAD_GAP_KB=512",
+        "SPLIT_DISPATCH=1", "WIDE_THREADS=5", "THIN_THREADS=4", "AHEAD_GAP_KB=512",
         "SYNC_JOIN=1", "ECL_JOIN=1", "ASYNC_SEND=1", "SUBMIT_FRAMES=2", "ASYNC_SWEEP=1",
         "HEAP_SWEEP_FAST=1", "LIST_VIEWS_KEEP=1", "WAVE_PAIRS_ONE=1", "DLSS_ORDERED_PLANES=1",
     };

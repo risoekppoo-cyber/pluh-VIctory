@@ -859,6 +859,7 @@ pub(crate) struct HostPipeline {
     /// (`victory_shader::emit::rect_list_gs`): its rectangle draws go out
     /// as the title gives them, three vertices a rectangle.
     pub(crate) rects: bool,
+    pub(crate) mods: Option<Box<ModPipeline>>,
     /// Its shaders, for reports of slow submissions.
     pub(crate) name: String,
     /// Its depth, stencil, cull and blend state in short, for the frame
@@ -1072,12 +1073,14 @@ impl HostPipeline {
                 }
             }
             for (n, s) in t.static_samplers.iter().enumerate() {
+                let filter = s.filter_for_host(aniso_point_mip_supported) as i32;
                 samplers.push(D3D12_STATIC_SAMPLER_DESC {
-                    Filter: D3D12_FILTER(s.filter_for_host(aniso_point_mip_supported) as i32),
+                    Filter: D3D12_FILTER(filter),
                     AddressU: crate::sampler::address_mode(s.address[0]),
                     AddressV: crate::sampler::address_mode(s.address[1]),
                     AddressW: crate::sampler::address_mode(s.address[2]),
-                    MipLODBias: s.mip_lod_bias,
+                    // `VICTORY_UPSCALE_MIP_BIAS` (default off).
+                    MipLODBias: crate::sampler::upscale_bias(filter, s.mip_lod_bias, s.min_lod, s.max_lod),
                     MaxAnisotropy: s.max_anisotropy,
                     ComparisonFunc: D3D12_COMPARISON_FUNC(s.comparison as i32),
                     BorderColor: D3D12_STATIC_BORDER_COLOR(s.border as i32),
@@ -1151,6 +1154,7 @@ impl HostPipeline {
                 inputs: Vec::new(),
                 rects: false,
                 state: String::new(),
+                mods: None,
             });
         }
         let Some(g) = g else {
@@ -1204,6 +1208,7 @@ impl HostPipeline {
                 inputs: Vec::new(),
                 rects: false,
                 state: String::new(),
+                mods: None,
             });
         }
 
@@ -1220,39 +1225,10 @@ impl HostPipeline {
                 Err(e) => tracing::warn!(error = %e, ?shaders, "no rectangle geometry stage"),
             }
         }
-        let (blend_state, target_formats) = host_blend_and_targets(&g.blend, &g.targets);
-        let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
-            // SAFETY: a borrowed pointer the description never releases.
-            pRootSignature: unsafe { std::mem::transmute_copy(&root) },
-            VS: code(0),
-            PS: code(1),
-            GS: rect_gs.as_ref().map_or(D3D12_SHADER_BYTECODE::default(), |gs| {
-                D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: gs.as_ptr().cast(),
-                    BytecodeLength: gs.len(),
-                }
-            }),
-            BlendState: blend_state,
-            SampleMask: g.sample_mask,
-            RasterizerState: g.rasterizer,
-            DepthStencilState: g.depth,
-            InputLayout: D3D12_INPUT_LAYOUT_DESC {
-                pInputElementDescs: g.inputs.as_ptr(),
-                NumElements: g.inputs.len() as u32,
-            },
-            IBStripCutValue: g.strip_cut,
-            // The console's rectangle and quad types draw as triangles on
-            // the host (see `draw`).
-            PrimitiveTopologyType: match g.topology.0 {
-                RECTANGLES | QUADS => D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
-                _ => g.topology,
-            },
-            NumRenderTargets: target_formats.NumRenderTargets,
-            RTVFormats: target_formats.RTFormats,
-            DSVFormat: g.depth_format,
-            SampleDesc: g.samples,
-            ..Default::default()
-        };
+        let gs = rect_gs.as_ref().map_or(D3D12_SHADER_BYTECODE::default(), |gs| {
+            D3D12_SHADER_BYTECODE { pShaderBytecode: gs.as_ptr().cast(), BytecodeLength: gs.len() }
+        });
+        let mut desc = graphics_desc(&root, code(0), code(1), gs, g);
         // A pipeline with the geometry stage has a name of its own in the
         // library; the others keep theirs.
         let name = |gs: Option<&Vec<u8>>| match gs {
@@ -1310,6 +1286,11 @@ impl HostPipeline {
             cull = g.rasterizer.CullMode.0,
             "host graphics state"
         );
+        let mods = if crate::mods::enabled() {
+            ModPipeline::new(g, &state, &bound, &desc)
+        } else {
+            None
+        };
         Some(HostPipeline {
             compute: false,
             mesh: false,
@@ -1320,6 +1301,7 @@ impl HostPipeline {
             slots: g.slots(),
             inputs: g.elements(),
             rects: rect_gs.is_some(),
+            mods,
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
@@ -1349,6 +1331,138 @@ impl HostPipeline {
                 )
             },
         })
+    }
+}
+
+/// Pointers in the description borrow the inputs through pipeline creation.
+fn graphics_desc(
+    root: &ID3D12RootSignature,
+    vs: D3D12_SHADER_BYTECODE,
+    ps: D3D12_SHADER_BYTECODE,
+    gs: D3D12_SHADER_BYTECODE,
+    g: &GraphicsState,
+) -> D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+    let (blend_state, target_formats) = host_blend_and_targets(&g.blend, &g.targets);
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+        // SAFETY: a borrowed pointer the description never releases.
+        pRootSignature: unsafe { std::mem::transmute_copy(root) },
+        VS: vs,
+        PS: ps,
+        GS: gs,
+        BlendState: blend_state,
+        SampleMask: g.sample_mask,
+        RasterizerState: g.rasterizer,
+        DepthStencilState: g.depth,
+        InputLayout: D3D12_INPUT_LAYOUT_DESC {
+            pInputElementDescs: g.inputs.as_ptr(),
+            NumElements: g.inputs.len() as u32,
+        },
+        IBStripCutValue: g.strip_cut,
+        // The console's rectangle and quad types draw as triangles on
+        // the host (see `draw`).
+        PrimitiveTopologyType: match g.topology.0 {
+            RECTANGLES | QUADS => D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            _ => g.topology,
+        },
+        NumRenderTargets: target_formats.NumRenderTargets,
+        RTVFormats: target_formats.RTFormats,
+        DSVFormat: g.depth_format,
+        SampleDesc: g.samples,
+        ..Default::default()
+    }
+}
+
+/// The draw key prefix and description for a lazy, read-only wireframe pass.
+pub(crate) struct ModPipeline {
+    pub(crate) key: blake3::Hash,
+    state: GraphicsState,
+    highlight: std::sync::OnceLock<Option<ID3D12PipelineState>>,
+}
+
+impl ModPipeline {
+    fn new(
+        g: &GraphicsState,
+        state: &str,
+        stages: &[Stage],
+        desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC,
+    ) -> Option<Box<Self>> {
+        let format = desc.RTVFormats[0];
+        if g.topology != D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
+            || g.depth_bounds
+            || !g.depth.DepthEnable.as_bool()
+            || g.samples.Count != 1
+            || desc.NumRenderTargets == 0
+            || desc.BlendState.RenderTarget[0].RenderTargetWriteMask & 7 == 0
+            || g.rasterizer.ConservativeRaster != D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF
+            || !matches!(
+                format,
+                DXGI_FORMAT_R8G8B8A8_UNORM
+                    | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+                    | DXGI_FORMAT_B8G8R8A8_UNORM
+                    | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+                    | DXGI_FORMAT_R10G10B10A2_UNORM
+                    | DXGI_FORMAT_R11G11B10_FLOAT
+                    | DXGI_FORMAT_R16G16B16A16_FLOAT
+                    | DXGI_FORMAT_R16G16B16A16_UNORM
+                    | DXGI_FORMAT_R32G32B32A32_FLOAT
+            )
+            || stages.len() != 2
+            || stages.iter().any(|stage| stage.translated().stores)
+        {
+            return None;
+        }
+        let mut key = blake3::Hasher::new();
+        key.update(b"Victory draw v1");
+        for stage in stages {
+            key.update(stage.shader.hash.as_bytes());
+        }
+        key.update(state.as_bytes());
+        Some(Box::new(Self {
+            key: key.finalize(),
+            state: g.clone(),
+            highlight: std::sync::OnceLock::new(),
+        }))
+    }
+
+    pub(crate) fn highlight(&self, p: &HostPipeline) -> Option<&ID3D12PipelineState> {
+        self.highlight.get_or_init(|| {
+            let host = host()?;
+            let vs = &p.stages[0].translated().host.dxil;
+            static PIXEL: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+            let ps = PIXEL.get_or_init(|| victory_shader::emit::host::stub_ps().dxil);
+            let bytecode = |bytes: &[u8]| D3D12_SHADER_BYTECODE {
+                pShaderBytecode: bytes.as_ptr().cast(),
+                BytecodeLength: bytes.len(),
+            };
+            let mut desc = graphics_desc(
+                &p.root, bytecode(vs), bytecode(ps), Default::default(), &self.state,
+            );
+            desc.RasterizerState.FillMode = D3D12_FILL_MODE_WIREFRAME;
+            desc.RasterizerState.AntialiasedLineEnable = false.into();
+            if desc.DepthStencilState.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ALL {
+                desc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_EQUAL;
+            }
+            desc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+            desc.DepthStencilState.StencilWriteMask = 0;
+            desc.DepthStencilState.StencilEnable = false.into();
+            desc.BlendState.AlphaToCoverageEnable = false.into();
+            desc.BlendState.IndependentBlendEnable = true.into();
+            for target in &mut desc.BlendState.RenderTarget {
+                target.BlendEnable = false.into();
+                target.LogicOpEnable = false.into();
+                target.RenderTargetWriteMask = 0;
+            }
+            // Only the first colour target is tinted. Keep alpha and all other targets.
+            desc.BlendState.RenderTarget[0].RenderTargetWriteMask = 7;
+            // SAFETY: shaders, input layout and root signature live through creation.
+            match unsafe { host.device.CreateGraphicsPipelineState(&desc) } {
+                Ok(pso) => Some(pso),
+                Err(error) => {
+                    tracing::warn!(%error, pipeline = %p.name, "mods highlight pipeline refused");
+                    None
+                }
+            }
+        }).as_ref()
     }
 }
 
@@ -1586,10 +1700,10 @@ fn root_signature(
                 std::sync::Mutex<std::collections::HashMap<Vec<u8>, ID3D12RootSignature>>,
             > = std::sync::OnceLock::new();
             let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-            if let Ok(guard) = cache.lock() {
-                if let Some(root) = guard.get(&bytes_vec) {
-                    return Ok((root.clone(), bytes_vec));
-                }
+            if let Ok(guard) = cache.lock()
+                && let Some(root) = guard.get(&bytes_vec)
+            {
+                return Ok((root.clone(), bytes_vec));
             }
             let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
             if let Ok(mut guard) = cache.lock() {

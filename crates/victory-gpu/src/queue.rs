@@ -1046,6 +1046,8 @@ extern "system" fn present(
         release_held(forces());
     }
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+    // `VICTORY_FRAME_LOG`: this frame's line.
+    crate::framelog::frame_end(frame);
     #[cfg(windows)]
     {
         crate::graph_dump::on_present(frame);
@@ -1101,6 +1103,7 @@ extern "system" fn present(
         if crate::capture::listed(frame) {
             before_sync();
             crate::capture::dump_targets(frame);
+            crate::capture::probes_flush(frame);
         }
     }
     #[cfg(windows)]

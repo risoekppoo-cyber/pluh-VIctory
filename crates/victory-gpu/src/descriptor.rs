@@ -1729,7 +1729,10 @@ fn lockfree_store_shape(at: usize, shape: Shape) {
         let chunk = chunk_cell.get_or_init(|| {
             let v: Vec<std::sync::OnceLock<Shape>> =
                 (0..SHAPE_CHUNK_LEN).map(|_| std::sync::OnceLock::new()).collect();
-            v.into_boxed_slice().try_into().ok().expect("shape chunk len")
+            match v.into_boxed_slice().try_into() {
+                Ok(chunk) => chunk,
+                Err(_) => unreachable!("shape chunk len"),
+            }
         });
         let _ = chunk[slot_idx].set(shape);
     }

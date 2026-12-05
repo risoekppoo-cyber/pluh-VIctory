@@ -162,3 +162,89 @@ from the full pixel signature (`VICTORY_PACKED_HALF_FULL_SIG=1`). Longroad
 `84f08fb8` supplies the whole-quad kill transformation for glass derivatives
 (`VICTORY_KILL_QUADS=1`). Both switches are opt-in and part of the shader
 cache key.
+
+## Water texture copy on Ryzen 7 9800X3D
+
+`VICTORY_WATER_BLOCK_COPY=1` reuses each row's XOR bits while copying a
+256×256 R32 water plane between linear rows and the four console tiles.
+It defaults off and applies to the layout enabled by
+`VICTORY_PLUH_WATER_LAYOUT=1`.
+
+The Series S and Series X fixtures matched every byte in both directions,
+including the untouched row padding. For a synthetic 256 KiB plane in a
+release build, the medians across 1,000-copy batches ranged from 15 to 28 µs
+with the original path and 4 to 9 µs with the block copy. These timings cover
+the CPU layout conversion. Gameplay frame times and rendered frames still
+need comparison.
+
+## Lighting flicker in the Fidelity and Extreme presets (RTX 5080)
+
+The flicker was whole frames coming out darker for one frame: about 7 %
+darker on Series S, up to 25 % on Series X (1440p to 4K). The dark level
+moves with the right one, so a part of the light is missing in those
+frames, not a stale exposure. It came with texture blips.
+
+`VICTORY_FRAME_LOG_PICTURE=1` measured it. The same walk through the dorm,
+corridor and canteen, Series S, Fidelity preset, one switch group off at a
+time (frames with a pulse of four or more grid cells; any pulse; blips):
+
+| Run | Big pulses | Any pulse | Blips | Mean frame |
+|---|---|---|---|---|
+| Preset | 2.3 % | 9.9 % | 6.4 % | 39.5 ms |
+| Six cache switches off | 0.0 % | 2.0 % | 1.7 % | 42.8 ms |
+| `TABLE_MEMO` and `TABLE_MEMO_SLOTS` off | 0.0 % | 1.5 % | 1.7 % | 39.5 ms |
+| `TABLE_MEMO_SLOTS` off | 0.0 % | 1.4 % | 1.5 % | 38.5 ms |
+| `FAST_PREP`, `REFRESH_NAMED`, `SUBMIT_FAST` off | 0.2 % | 8.2 % | 5.9 % | 42.6 ms |
+| `LIST_VIEWS_KEEP` off | 1.5 % | 9.4 % | 6.8 % | 38.9 ms |
+| `TABLE_MEMO=verify` | 0.0 % | 1.8 % | 1.6 % | 39.9 ms |
+
+`TABLE_MEMO_SLOTS` alone caused it and gained nothing, so both presets
+leave it out. Its verify mode found no hit that changed the list's epoch or
+its steps, and limiting it to buffers or to textures flickered as much, so
+what a hit leaves out is still to be found. The 1.5 % that stays is the
+camera and particles.
+
+## Series X bottom band and blue patches (RTX 5080, 1440p scene to 4K)
+
+Series X shows a static band along the bottom of the dorm window scene:
+smeared blocks, solid blue patches and a squashed copy of the wall photo.
+It shows at native 4K with DLSS off as well as with `VICTORY_SERIESX_DLSS`,
+so the patch does not cause it. Series S, in the same scene, has no band.
+
+A target dump of a window frame (`VICTORY_CAPTURE_FRAMES`,
+`VICTORY_DUMP_TARGETS=1`) traces it to the compute pass
+`2dc364df5d3278b8`. It runs as an indirect dispatch (its arguments at title
+memory `0xd9358ffc0`) and writes six full-size targets. The first of them
+(2560x1440 R8) is zero in exactly its bottom 64 rows (1376 to 1440) except
+under one object; depth and normals are whole there. The passes that read
+these targets give the band, and the blue patches come from the same
+region.
+
+`VICTORY_LOG_DISPATCH` showed why. That pass and its twin (`940c2635dc1312f4`)
+always share 115,200 groups a frame (2560x1440 over 32), but the pass alone
+asks for 76,000 to 111,000 groups in x. The card runs at most 65,535, so the
+rest of its list never ran. Series S stays under the limit. With
+`VICTORY_SPLIT_DISPATCH=1` (the dispatch runs in parts) the band and the blue
+patches are gone, and the flicker stays as low as before (0.0 % big pulses,
+1.9 % any). Both presets now set it.
+
+`VICTORY_SERIESX_DLSS` with `VICTORY_DLSS_MODE=dlaa` stopped the title at
+its own assert during boot: DLAA has no FidelityFX mode the title knows.
+The patch now refuses DLAA and the run goes on unpatched.
+
+## Microstutter at Series X 1440p to 4K (RTX 5080)
+
+A walk around the dorm, Fidelity preset with `VICTORY_SERIESX_DLSS=1` (DLSS
+quality), no capture (capture saves every eighth world frame and looks like
+a stall every eight frames):
+
+| Cap | Mean | p99 | Spread | Frame-to-frame jumps over 8 ms | Over 50 ms |
+|---|---|---|---|---|---|
+| None (`--fps 60`) | 29.5 ms | 52.0 ms | 7.9 ms | 30.7 % | 1.2 % |
+| 30 | 33.9 ms | 47.4 ms | 3.1 ms | 5.7 % | 0.8 % |
+| 30 and `VICTORY_PACE_STEADY=1` | 35.9 ms | 56.6 ms | 6.3 ms | 11.2 % | 2.9 % |
+
+Uncapped, frames take 16 to 40 ms one after another, which shows as
+microstutter at about 34 fps. The launcher's 30 cap evens them out;
+`VICTORY_PACE_STEADY` makes it worse. The few frames over 50 ms come with new
+textures streaming in.
