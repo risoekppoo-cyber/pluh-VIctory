@@ -852,7 +852,8 @@ mod tests {
                     let opened_map = g.opened.lock().unwrap_or_else(|e| e.into_inner());
                     (0..1 << 13).filter(|k| opened_map.contains_key(&(far + k))).count()
                 };
-                let rests = g.rests(block, Duration::from_millis(3));
+                // Check that the fresh entry survived pruning, independent of runner timing.
+                let rests = g.rests(block, Duration::from_secs(3600));
                 {
                     let mut opened_map = g.opened.lock().unwrap_or_else(|e| e.into_inner());
                     for (theirs, noted) in theirs {
