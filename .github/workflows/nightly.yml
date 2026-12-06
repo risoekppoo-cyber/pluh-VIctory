@@ -43,7 +43,7 @@ jobs:
       prev_tag: ${{ steps.plan.outputs.prev_tag }}
       prev_commit: ${{ steps.plan.outputs.prev_commit }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
           fetch-depth: 1
@@ -71,7 +71,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Upload nightly plan
         if: steps.plan.outputs.should_build == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: nightly-plan-${{ github.run_id }}-${{ github.run_attempt }}
           path: nightly-plan.json
@@ -90,13 +90,13 @@ jobs:
       zip_sha256: ${{ steps.manifest.outputs.zip_sha256 }}
       signed: ${{ steps.package.outputs.signed }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.plan.outputs.source_commit }}
           fetch-depth: 50
           persist-credentials: false
       - name: Download nightly plan
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: nightly-plan-${{ github.run_id }}-${{ github.run_attempt }}
           path: .nightly-plan
@@ -152,7 +152,7 @@ jobs:
             --run-url "$env:RUN_URL"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Upload staged nightly bundle
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: nightly-windows-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
@@ -174,13 +174,13 @@ jobs:
       attestations: write
       id-token: write
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.plan.outputs.source_commit }}
           fetch-depth: 1
           persist-credentials: false
       - name: Download staged nightly bundle
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: nightly-windows-${{ github.run_id }}-${{ github.run_attempt }}
           path: dist/nightly
@@ -195,7 +195,7 @@ jobs:
             --expected-sha256 "$env:EXPECTED_SHA256"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Attest build provenance
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: dist/nightly/${{ needs.plan.outputs.asset }}
       - name: Create nightly prerelease

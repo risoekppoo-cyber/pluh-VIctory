@@ -22,7 +22,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       # The version and components pinned in rust-toolchain.toml.
@@ -48,7 +48,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - run: rustup toolchain install
@@ -69,7 +69,7 @@ jobs:
             -OutDir dist\ci `
             -SourceCommit $env:SOURCE_COMMIT
       - name: Upload Windows build artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: victory-pluh-windows-x86_64-${{ github.sha }}
           path: dist/ci/*
