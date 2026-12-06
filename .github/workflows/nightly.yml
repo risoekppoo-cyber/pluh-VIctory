@@ -1,0 +1,232 @@
+name: Nightly Windows Publish
+
+on:
+  schedule:
+    - cron: '0 5 * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 'Build and publish even if no new commits landed since the last nightly'
+        type: boolean
+        default: false
+      keep:
+        description: 'Number of recent nightly prereleases to retain'
+        type: string
+        default: '7'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-windows
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  plan:
+    name: Plan nightly
+    if: (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main') && github.ref_type == 'branch'
+    runs-on: windows-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      should_build: ${{ steps.plan.outputs.should_build }}
+      reason: ${{ steps.plan.outputs.reason }}
+      version: ${{ steps.plan.outputs.version }}
+      tag: ${{ steps.plan.outputs.tag }}
+      asset: ${{ steps.plan.outputs.asset }}
+      release_name: ${{ steps.plan.outputs.release_name }}
+      source_commit: ${{ steps.plan.outputs.source_commit }}
+      prev_tag: ${{ steps.plan.outputs.prev_tag }}
+      prev_commit: ${{ steps.plan.outputs.prev_commit }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Compute nightly identity & check for changes
+        id: plan
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE_BUILD: ${{ inputs.force == true && 'true' || 'false' }}
+        run: |
+          $argsList = @(
+            '-B', 'scripts/ci_nightly.py', 'plan',
+            '--cargo-toml', 'Cargo.toml',
+            '--repository', $env:GITHUB_REPOSITORY,
+            '--commit', $env:GITHUB_SHA,
+            '--run-id', $env:GITHUB_RUN_ID,
+            '--run-attempt', $env:GITHUB_RUN_ATTEMPT,
+            '--output-json', 'nightly-plan.json'
+          )
+          if ($env:FORCE_BUILD -eq 'true') {
+            $argsList += '--force'
+          }
+          python @argsList
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Upload nightly plan
+        if: steps.plan.outputs.should_build == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-plan-${{ github.run_id }}-${{ github.run_attempt }}
+          path: nightly-plan.json
+          if-no-files-found: error
+          retention-days: 7
+
+  build:
+    name: Build & verify Windows nightly
+    needs: plan
+    if: needs.plan.outputs.should_build == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    outputs:
+      zip_sha256: ${{ steps.manifest.outputs.zip_sha256 }}
+      signed: ${{ steps.package.outputs.signed }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.plan.outputs.source_commit }}
+          fetch-depth: 50
+          persist-credentials: false
+      - name: Download nightly plan
+        uses: actions/download-artifact@v4
+        with:
+          name: nightly-plan-${{ github.run_id }}-${{ github.run_attempt }}
+          path: .nightly-plan
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release
+      - name: Verify checks & tests
+        run: |
+          cargo run --locked -p xtask -- verify
+          cargo run --locked -p xtask -- switches --check
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo test --workspace --locked
+          python -m unittest discover -s scripts -p "test_*.py" -v
+      - name: Build runtime (release)
+        run: cargo build --release --locked --bin victory-pluh-runtime
+      - name: Package & smoke-test Windows nightly
+        id: package
+        shell: pwsh
+        env:
+          NIGHTLY_VERSION: ${{ needs.plan.outputs.version }}
+          SOURCE_COMMIT: ${{ needs.plan.outputs.source_commit }}
+          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+        run: |
+          $signArgs = @{}
+          if ($env:WINDOWS_CERTIFICATE -and $env:WINDOWS_CERTIFICATE_PASSWORD) {
+            $signArgs['SignPfxBase64'] = $env:WINDOWS_CERTIFICATE
+            $signArgs['SignPfxPassword'] = $env:WINDOWS_CERTIFICATE_PASSWORD
+          }
+          .\scripts\Package-WindowsRelease.ps1 `
+            -Version $env:NIGHTLY_VERSION `
+            -Channel nightly `
+            -OutDir dist\nightly `
+            -SourceCommit $env:SOURCE_COMMIT `
+            @signArgs
+      - name: Generate NIGHTLY.json, SHA256SUMS.txt & release notes
+        id: manifest
+        shell: pwsh
+        env:
+          NIGHTLY_ASSET: ${{ needs.plan.outputs.asset }}
+          IS_SIGNED: ${{ steps.package.outputs.signed }}
+          EVENT_NAME: ${{ github.event_name }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python -B scripts/ci_nightly.py manifest `
+            --plan-json .nightly-plan/nightly-plan.json `
+            --zip-path "dist/nightly/$env:NIGHTLY_ASSET" `
+            --out-dir dist/nightly `
+            --repo-root . `
+            --signed "$env:IS_SIGNED" `
+            --event-name "$env:EVENT_NAME" `
+            --run-url "$env:RUN_URL"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Upload staged nightly bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-windows-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            dist/nightly/${{ needs.plan.outputs.asset }}
+            dist/nightly/NIGHTLY.json
+            dist/nightly/SHA256SUMS.txt
+            dist/nightly/RELEASE_NOTES.md
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    name: Publish Windows nightly
+    needs: [plan, build]
+    if: needs.plan.outputs.should_build == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      attestations: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.plan.outputs.source_commit }}
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Download staged nightly bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: nightly-windows-${{ github.run_id }}-${{ github.run_attempt }}
+          path: dist/nightly
+      - name: Verify staged archive digest
+        shell: pwsh
+        env:
+          NIGHTLY_ASSET: ${{ needs.plan.outputs.asset }}
+          EXPECTED_SHA256: ${{ needs.build.outputs.zip_sha256 }}
+        run: |
+          python -B scripts/ci_nightly.py verify `
+            --zip-path "dist/nightly/$env:NIGHTLY_ASSET" `
+            --expected-sha256 "$env:EXPECTED_SHA256"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/nightly/${{ needs.plan.outputs.asset }}
+      - name: Create nightly prerelease
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NIGHTLY_TAG: ${{ needs.plan.outputs.tag }}
+          NIGHTLY_TITLE: ${{ needs.plan.outputs.release_name }}
+          NIGHTLY_ASSET: ${{ needs.plan.outputs.asset }}
+          NIGHTLY_COMMIT: ${{ needs.plan.outputs.source_commit }}
+        run: |
+          gh release create $env:NIGHTLY_TAG `
+            "dist/nightly/$env:NIGHTLY_ASSET" `
+            "dist/nightly/SHA256SUMS.txt" `
+            "dist/nightly/NIGHTLY.json" `
+            --repo $env:GITHUB_REPOSITORY `
+            --target $env:NIGHTLY_COMMIT `
+            --title $env:NIGHTLY_TITLE `
+            --notes-file "dist/nightly/RELEASE_NOTES.md" `
+            --prerelease `
+            --latest=false
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Prune older nightly releases
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NIGHTLY_TAG: ${{ needs.plan.outputs.tag }}
+          KEEP_COUNT: ${{ inputs.keep || '7' }}
+        run: |
+          python -B scripts/ci_nightly.py prune `
+            --repository $env:GITHUB_REPOSITORY `
+            --keep $env:KEEP_COUNT `
+            --keep-tag $env:NIGHTLY_TAG
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

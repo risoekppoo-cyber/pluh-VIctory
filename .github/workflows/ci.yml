@@ -3,27 +3,35 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [master, main]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
   check:
+    name: Checks & tests (Windows)
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
       # The version and components pinned in rust-toolchain.toml.
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
+      - name: Repository hygiene
+        run: |
+          cargo run --locked -p xtask -- verify
+          cargo run --locked -p xtask -- switches --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Clippy, diagnostics build
@@ -31,3 +39,39 @@ jobs:
       # Includes xtask's repository_passes_policy, the asset-policy check.
       - name: Tests
         run: cargo test --workspace --locked
+      - name: CI script tests
+        run: python -m unittest discover -s scripts -p "test_*.py" -v
+
+  build-windows:
+    name: Build Windows package
+    needs: check
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release
+      - name: Build runtime (release)
+        run: cargo build --release --locked --bin victory-pluh-runtime
+      - name: Package & smoke-test Windows build
+        shell: pwsh
+        env:
+          SOURCE_COMMIT: ${{ github.sha }}
+        run: |
+          $shortSha = $env:SOURCE_COMMIT.Substring(0, 12)
+          .\scripts\Package-WindowsRelease.ps1 `
+            -Version "ci-$shortSha" `
+            -Channel ci `
+            -OutDir dist\ci `
+            -SourceCommit $env:SOURCE_COMMIT
+      - name: Upload Windows build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: victory-pluh-windows-x86_64-${{ github.sha }}
+          path: dist/ci/*
+          if-no-files-found: error
+          retention-days: 14

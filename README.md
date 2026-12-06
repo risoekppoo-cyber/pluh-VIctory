@@ -207,8 +207,31 @@ cargo test --workspace --all-features --locked -- --test-threads=1
 cargo run --locked -p xtask -- policy
 ```
 
-CI runs clippy and the tests on every push to `main` and on pull requests
-([.github/workflows/ci.yml](.github/workflows/ci.yml)).
+CI runs repository hygiene checks, clippy, unit tests, and packages a portable
+Windows x86_64 build artifact on every push to `master`/`main` and on pull
+requests ([.github/workflows/ci.yml](.github/workflows/ci.yml)).
+
+## Automated Windows builds and nightlies
+
+- **CI autobuilds** ([.github/workflows/ci.yml](.github/workflows/ci.yml)):
+  runs checks, tests, and uploads a portable `victory-pluh-*-windows-x86_64-ci.zip`
+  artifact with `SHA256SUMS.txt` on every passing push and pull request.
+- **Nightly prereleases** ([.github/workflows/nightly.yml](.github/workflows/nightly.yml)):
+  runs daily at `05:00 UTC` (or manually via `workflow_dispatch`), skips unchanged
+  commits unless `force` is enabled, runs verification checks and offline smoke
+  tests, attests build provenance, publishes a GitHub prerelease
+  (`v<version>-nightly.<YYYYMMDD>.<run_id>.<attempt>.g<sha12>`) containing
+  `victory-pluh-<version>-windows-x86_64-nightly.zip`, `SHA256SUMS.txt`, and
+  `NIGHTLY.json`, and retains the 7 newest nightlies.
+- **Tagged releases** ([.github/workflows/release.yml](.github/workflows/release.yml)):
+  triggers on `v*` tags (excluding `v*-nightly*`) or manual dispatch to publish a
+  Windows portable zip, `SHA256SUMS.txt`, and build provenance attestation.
+- **Optional Authenticode signing:** set `WINDOWS_CERTIFICATE` (base64 PFX) and
+  `WINDOWS_CERTIFICATE_PASSWORD` repository secrets to automatically sign
+  `VIctory-Pluh.exe` and `victory-pluh-runtime.exe` during nightly and tagged
+  releases; without them, workflows publish unsigned builds cleanly.
+- **Local packaging:** run `.\scripts\Package-WindowsRelease.ps1 -BuildRuntime`
+  to reproduce the portable Windows zip locally.
 
 ## Branches
 
