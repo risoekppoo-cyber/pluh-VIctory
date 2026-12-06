@@ -132,7 +132,6 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 1
-          persist-credentials: false
       - name: Download staged release bundle
         uses: actions/download-artifact@v8
         with:
@@ -173,9 +172,13 @@ jobs:
             gh release upload $env:RELEASE_TAG @assets --repo $env:GITHUB_REPOSITORY --clobber
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } else {
+            if ($env:GITHUB_REF -cne "refs/tags/$env:RELEASE_TAG") {
+              git push origin "${env:GITHUB_SHA}:refs/tags/$env:RELEASE_TAG"
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
             $flags = @(
               '--repo', $env:GITHUB_REPOSITORY,
-              '--target', $env:GITHUB_SHA,
+              '--verify-tag',
               '--title', "VIctory-Pluh $env:RELEASE_TAG",
               '--generate-notes'
             )

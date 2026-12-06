@@ -184,7 +184,6 @@ jobs:
         with:
           ref: ${{ needs.plan.outputs.source_commit }}
           fetch-depth: 1
-          persist-credentials: false
       - name: Download staged nightly bundle
         uses: actions/download-artifact@v8
         with:
@@ -213,12 +212,16 @@ jobs:
           NIGHTLY_ASSET: ${{ needs.plan.outputs.asset }}
           NIGHTLY_COMMIT: ${{ needs.plan.outputs.source_commit }}
         run: |
+          # Push the tag explicitly so the Releases API can publish from an existing ref.
+          git push origin "${env:NIGHTLY_COMMIT}:refs/tags/$env:NIGHTLY_TAG"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
           gh release create $env:NIGHTLY_TAG `
             "dist/nightly/$env:NIGHTLY_ASSET" `
             "dist/nightly/SHA256SUMS.txt" `
             "dist/nightly/NIGHTLY.json" `
             --repo $env:GITHUB_REPOSITORY `
-            --target $env:NIGHTLY_COMMIT `
+            --verify-tag `
             --title $env:NIGHTLY_TITLE `
             --notes-file "dist/nightly/RELEASE_NOTES.md" `
             --prerelease `
