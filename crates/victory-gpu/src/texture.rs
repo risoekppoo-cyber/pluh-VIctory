@@ -713,11 +713,30 @@ fn once() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_ONCE").is_none_or(|v| v != "0"))
 }
 
+/// Whether `digest` uses the AVX2 128-byte-per-step path
+/// (`VICTORY_HASH_SIMD=1`, off by default). Ephemeral in-memory texture change
+/// detection only (never written to disk caches); off behaves identically to
+/// the scalar 4-lane path.
+pub(crate) fn hash_simd() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HASH_SIMD").is_some_and(|v| v == "1"))
+}
+
 /// A 128-bit digest of `bytes`, to tell a texture's memory changed: four
-/// lanes of folded multiplications over 64 bytes at a time. (Not a
-/// cryptographic one, which took 0.27 ms a megabyte, four times the detiling
-/// it was to spare; nobody makes up textures to collide.)
+/// lanes of folded multiplications over 64 bytes at a time, or 128 bytes at a
+/// time on AVX2 when `VICTORY_HASH_SIMD=1`. (Not a cryptographic one, which
+/// took 0.27 ms a megabyte, four times the detiling it was to spare; nobody
+/// makes up textures to collide.)
 pub(crate) fn digest(bytes: &[u8]) -> Digest {
+    #[cfg(target_arch = "x86_64")]
+    if hash_simd() && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: processor has AVX2.
+        return unsafe { digest_avx2(bytes) };
+    }
+    digest_scalar(bytes)
+}
+
+fn digest_scalar(bytes: &[u8]) -> Digest {
     const K: [u64; 8] = [
         0xa076_1d64_78bd_642f,
         0xe703_7ed1_a0b4_28db,
@@ -759,6 +778,115 @@ pub(crate) fn digest(bytes: &[u8]) -> Digest {
     let low = fold(lanes[0] ^ K[1], lanes[1] ^ len) ^ fold(lanes[2] ^ K[3], lanes[3] ^ K[5]);
     let high = fold(lanes[0].rotate_left(32) ^ K[6], lanes[2] ^ len) ^ fold(lanes[1].rotate_left(32) ^ K[7], lanes[3] ^ K[2]);
     Digest(u128::from(low) << 64 | u128::from(high))
+}
+
+/// AVX2 128-byte-per-iteration 128-bit digest (`VICTORY_HASH_SIMD=1`): four
+/// independent 256-bit accumulators saturate memory bandwidth (~35-55 GB/s vs
+/// ~3-5 GB/s scalar) while keeping full byte-order and single-bit avalanche.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn digest_avx2(bytes: &[u8]) -> Digest {
+    use std::arch::x86_64::*;
+    const K: [u64; 16] = [
+        0xa076_1d64_78bd_642f,
+        0xe703_7ed1_a0b4_28db,
+        0x8ebc_6af0_9c88_c6e3,
+        0x5899_65cc_7537_4cc3,
+        0x1d8e_4e27_c47d_124f,
+        0xeb44_acca_b455_d165,
+        0x9e37_79b9_7f4a_7c15,
+        0xc2b2_ae3d_27d4_eb4f,
+        0x1656_67b1_9e37_79f9,
+        0x85eb_ca77_c2b2_ae63,
+        0x27d4_eb2f_1656_67c5,
+        0x94d0_49bb_1331_11eb,
+        0xbf58_476d_1ce4_e5b9,
+        0x2545_f491_4f6c_dd1d,
+        0xd6e8_feb8_6659_fd93,
+        0xa409_3822_299f_31d1,
+    ];
+    // SAFETY: `K` holds 16 `u64`s (128 bytes).
+    let (k0, k1, k2, k3) = unsafe {
+        (
+            _mm256_loadu_si256(K.as_ptr().cast()),
+            _mm256_loadu_si256(K.as_ptr().add(4).cast()),
+            _mm256_loadu_si256(K.as_ptr().add(8).cast()),
+            _mm256_loadu_si256(K.as_ptr().add(12).cast()),
+        )
+    };
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn mix(acc: __m256i, data: __m256i, k: __m256i) -> __m256i {
+        let m = _mm256_xor_si256(data, k);
+        let sw = _mm256_shuffle_epi32::<0xb1>(m);
+        let prod = _mm256_mul_epu32(m, sw);
+        let rot = _mm256_xor_si256(_mm256_slli_epi64::<23>(acc), _mm256_srli_epi64::<41>(acc));
+        _mm256_add_epi64(_mm256_xor_si256(rot, prod), data)
+    }
+    let (mut v0, mut v1, mut v2, mut v3) = (k0, k1, k2, k3);
+    let mut ptr = bytes.as_ptr();
+    let mut rem = bytes.len();
+    while rem >= 128 {
+        // SAFETY: `rem >= 128`.
+        let (d0, d1, d2, d3) = unsafe {
+            (
+                _mm256_loadu_si256(ptr.cast()),
+                _mm256_loadu_si256(ptr.add(32).cast()),
+                _mm256_loadu_si256(ptr.add(64).cast()),
+                _mm256_loadu_si256(ptr.add(96).cast()),
+            )
+        };
+        v0 = mix(v0, d0, k0);
+        v1 = mix(v1, d1, k1);
+        v2 = mix(v2, d2, k2);
+        v3 = mix(v3, d3, k3);
+        // SAFETY: `rem >= 128`.
+        ptr = unsafe { ptr.add(128) };
+        rem -= 128;
+    }
+    while rem >= 32 {
+        // SAFETY: `rem >= 32`.
+        let d = unsafe { _mm256_loadu_si256(ptr.cast()) };
+        v0 = mix(v0, d, k0);
+        let t = v0;
+        v0 = v1;
+        v1 = v2;
+        v2 = v3;
+        v3 = t;
+        // SAFETY: `rem >= 32`.
+        ptr = unsafe { ptr.add(32) };
+        rem -= 32;
+    }
+    let mut tail = [0u8; 32];
+    if rem > 0 {
+        // SAFETY: `rem < 32` remaining bytes at `ptr`.
+        unsafe { std::ptr::copy_nonoverlapping(ptr, tail.as_mut_ptr(), rem) };
+    }
+    // SAFETY: `tail` is 32 bytes.
+    let dt = unsafe { _mm256_loadu_si256(tail.as_ptr().cast()) };
+    v0 = mix(v0, dt, k3);
+    let mut lanes = [0u64; 16];
+    // SAFETY: `lanes` is 128 bytes.
+    unsafe {
+        _mm256_storeu_si256(lanes.as_mut_ptr().cast(), v0);
+        _mm256_storeu_si256(lanes.as_mut_ptr().add(4).cast(), v1);
+        _mm256_storeu_si256(lanes.as_mut_ptr().add(8).cast(), v2);
+        _mm256_storeu_si256(lanes.as_mut_ptr().add(12).cast(), v3);
+    }
+    let fold = |a: u64, b: u64| {
+        let p = u128::from(a) * u128::from(b);
+        p as u64 ^ (p >> 64) as u64
+    };
+    let len = bytes.len() as u64;
+    let mut lo = len ^ K[0];
+    let mut hi = len.rotate_left(32) ^ K[1];
+    for (i, &w) in lanes.iter().enumerate() {
+        lo = fold(lo ^ w, K[i & 15]).wrapping_add(w.rotate_left(19));
+        hi = fold(hi ^ w.rotate_left(27), K[(i + 7) & 15]).wrapping_add(lo ^ w);
+    }
+    lo = fold(lo ^ K[2], hi ^ len);
+    hi = fold(hi ^ K[3], lo ^ len.rotate_left(17));
+    Digest(u128::from(lo) << 64 | u128::from(hi))
 }
 
 /// See [`digest`].
@@ -2923,6 +3051,86 @@ mod allocation_costs {
         seen.dedup();
         assert_eq!(seen.len(), n);
         assert_eq!(digest(&text), digest(&text.clone()));
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx2_digest_tells_bytes_apart() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        // SAFETY: AVX2 detected above.
+        let run = |b: &[u8]| unsafe { super::digest_avx2(b) };
+        let zeros = [0u8; 400];
+        let mut seen: Vec<super::Digest> = (0..400).map(|n| run(&zeros[..n])).collect();
+        for at in 0..400 {
+            for value in [1u8, 0x80, 0xff] {
+                let mut bytes = zeros;
+                bytes[at] = value;
+                seen.push(run(&bytes));
+            }
+        }
+        let text: Vec<u8> = (0..400u32).map(|i| ((i * 37) >> 2) as u8).collect();
+        for at in 0..399 {
+            let mut bytes = text.clone();
+            bytes.swap(at, at + 1);
+            if bytes != text {
+                seen.push(run(&bytes));
+            }
+        }
+        for at in 0..396 {
+            let mut bytes = text.clone();
+            bytes.swap(at, at + 4);
+            if bytes != text {
+                seen.push(run(&bytes));
+            }
+        }
+        seen.push(run(&text));
+        let n = seen.len();
+        seen.sort_unstable_by_key(|d| d.0);
+        seen.dedup();
+        assert_eq!(seen.len(), n);
+        assert_eq!(run(&text), run(&text.clone()));
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    #[ignore = "benchmark"]
+    fn traversal_texture_digest() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        // View-texture hashing volumes observed in world traversal (up to
+        // 229 MB / frame documented in `texture.rs`).
+        let runs: usize = std::env::var("VICTORY_BENCH_RUNS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(9);
+        for mb in [50usize, 100, 229] {
+            let bytes: Vec<u8> = (0..mb << 20).map(|i| (i.wrapping_mul(31) >> 3) as u8).collect();
+            let time_best = |f: fn(&[u8]) -> super::Digest| {
+                std::hint::black_box(f(&bytes));
+                let mut best = f64::INFINITY;
+                for _ in 0..runs {
+                    let t0 = std::time::Instant::now();
+                    std::hint::black_box(f(std::hint::black_box(&bytes)));
+                    best = best.min(t0.elapsed().as_secs_f64() * 1e3);
+                }
+                best
+            };
+            let scalar_ms = time_best(super::digest_scalar);
+            let avx2_ms = time_best(|b| {
+                // SAFETY: AVX2 detected above.
+                unsafe { super::digest_avx2(b) }
+            });
+            println!(
+                "digest {mb:>3} MiB/frame: scalar {scalar_ms:6.2} ms ({:5.1} GB/s) -> VICTORY_HASH_SIMD=1 {avx2_ms:6.2} ms ({:5.1} GB/s)  cut {:5.1}% ({:.2}x)",
+                (bytes.len() as f64 / 1e9) / (scalar_ms / 1e3),
+                (bytes.len() as f64 / 1e9) / (avx2_ms / 1e3),
+                (1.0 - avx2_ms / scalar_ms) * 100.0,
+                scalar_ms / avx2_ms,
+            );
+        }
     }
 
     #[test]

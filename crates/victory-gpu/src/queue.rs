@@ -1097,6 +1097,9 @@ extern "system" fn present(
     }
     #[cfg(all(windows, feature = "diagnostics"))]
     {
+        // `VICTORY_OPS_ASYNC_CAPTURE`: this frame's ops sealed in the ring,
+        // nothing waited for (off: one `OnceLock` read).
+        crate::capture::ops_ring::at_present(frame);
         crate::capture::frame_drew(frame, crate::draw::drawn());
         // `VICTORY_DUMP_TRIGGER`: the frame after next, if its file is there.
         crate::capture::trigger::at_present();

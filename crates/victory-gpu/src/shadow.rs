@@ -230,6 +230,145 @@ pub(crate) struct Shadow {
     /// (`crate::gpu_owned`). Fast lock-free guard so buffers with 0 owned
     /// blocks pay zero shard-lookup cost in `update_free` / `card_steps`.
     owned_blocks: std::sync::atomic::AtomicUsize,
+    /// Announcement-driven upload tracker (`VICTORY_ANNOUNCE_UPLOADS=1`, off
+    /// by default) for verified write-combined CPU-written buffers.
+    announced: AnnouncedWrites,
+}
+
+/// Announcement-driven dirty-span tracker for verified CPU-written
+/// write-combined buffers (`VICTORY_ANNOUNCE_UPLOADS=1`, off by default).
+/// When enrolled, a clean refresh checks a single atomic boolean instead of
+/// locking `copied`/the write-watch journal, and a dirty refresh copies only
+/// the exact announced byte spans instead of whole 4 KiB / 64 KiB pages.
+struct AnnouncedWrites {
+    enrolled: std::sync::atomic::AtomicBool,
+    dirty: std::sync::atomic::AtomicBool,
+    spans: Mutex<Vec<(usize, usize)>>,
+}
+
+impl AnnouncedWrites {
+    const fn new() -> Self {
+        Self {
+            enrolled: std::sync::atomic::AtomicBool::new(false),
+            dirty: std::sync::atomic::AtomicBool::new(false),
+            spans: Mutex::new(Vec::new()),
+        }
+    }
+
+    #[inline]
+    fn is_enrolled(&self) -> bool {
+        self.enrolled.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn enroll(&self) {
+        self.enrolled.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    fn disable(&self) {
+        if self.enrolled.swap(false, Ordering::AcqRel) {
+            self.dirty.store(false, Ordering::Release);
+            self.spans.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+    }
+
+    #[inline]
+    fn has_dirty(&self) -> bool {
+        self.dirty.load(Ordering::Acquire)
+    }
+
+    fn announce(&self, from: usize, to: usize) {
+        if from >= to {
+            return;
+        }
+        let mut spans = self.spans.lock().unwrap_or_else(|e| e.into_inner());
+        // Insert and coalesce overlapping or adjacent spans in sorted order.
+        let mut new_from = from;
+        let mut new_to = to;
+        let mut insert_at = spans.len();
+        let mut remove_end = spans.len();
+        for (idx, &(a, b)) in spans.iter().enumerate() {
+            if b < new_from {
+                continue;
+            }
+            if a > new_to {
+                if insert_at == spans.len() {
+                    insert_at = idx;
+                    remove_end = idx;
+                }
+                break;
+            }
+            if insert_at == spans.len() {
+                insert_at = idx;
+            }
+            new_from = new_from.min(a);
+            new_to = new_to.max(b);
+            remove_end = idx + 1;
+        }
+        if insert_at == spans.len() {
+            spans.push((new_from, new_to));
+        } else {
+            spans.splice(insert_at..remove_end, std::iter::once((new_from, new_to)));
+        }
+        self.dirty.store(true, Ordering::Release);
+    }
+
+    /// Extracts and returns every coalesced announced span overlapping
+    /// `[from, to)`, leaving non-overlapping remainders queued. Uses binary
+    /// search (`O(log N)`) and updates `spans` in place with zero reallocation
+    /// on non-overlapping queries.
+    fn take_overlapping(&self, from: usize, to: usize) -> Vec<(usize, usize)> {
+        if from >= to || !self.dirty.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let mut spans = self.spans.lock().unwrap_or_else(|e| e.into_inner());
+        let first = spans.partition_point(|&(_, b)| b <= from);
+        if first == spans.len() || spans[first].0 >= to {
+            return Vec::new();
+        }
+        let mut end = first;
+        while end < spans.len() && spans[end].0 < to {
+            end += 1;
+        }
+        let mut taken = Vec::with_capacity(end - first);
+        let mut replacement = [None, None];
+        let mut rep_len = 0usize;
+        for &(a, b) in &spans[first..end] {
+            let lo = a.max(from);
+            let hi = b.min(to);
+            if lo < hi {
+                taken.push((lo, hi));
+            }
+            if a < from {
+                replacement[rep_len] = Some((a, from));
+                rep_len += 1;
+            }
+            if b > to {
+                replacement[rep_len] = Some((to, b));
+                rep_len += 1;
+            }
+        }
+        spans.splice(first..end, replacement[..rep_len].iter().flatten().copied());
+        self.dirty.store(!spans.is_empty(), Ordering::Release);
+        taken
+    }
+}
+
+/// Whether verified write-combined CPU-written buffers use announcement-driven
+/// uploads (`VICTORY_ANNOUNCE_UPLOADS=1`; off by default). Clean refreshes
+/// short-circuit in a single atomic load without write-watch/journal locks,
+/// and dirty refreshes copy only the exact announced byte spans.
+fn announce_uploads() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ANNOUNCE_UPLOADS").is_some_and(|v| v == "1"))
+}
+
+/// Whether [`changed_runs`] uses AVX2 32/128-byte comparisons
+/// (`VICTORY_SHADOW_SIMD=1`; off by default).
+fn shadow_simd() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SHADOW_SIMD").is_some_and(|v| v == "1"))
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -2854,6 +2993,15 @@ impl Drop for Compared {
 /// (offset, bytes) in order: every differing byte is in a run and no equal
 /// byte is.
 fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+    #[cfg(target_arch = "x86_64")]
+    if shadow_simd() && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: processor has AVX2.
+        return unsafe { changed_runs_avx2(now, was) };
+    }
+    changed_runs_scalar(now, was)
+}
+
+fn changed_runs_scalar(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
     let n = now.len().min(was.len());
     let mut runs = Vec::new();
     let mut i = 0;
@@ -2873,6 +3021,92 @@ fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
             break;
         }
         let first = i;
+        while i < n && now[i] != was[i] {
+            i += 1;
+        }
+        runs.push((first, i - first));
+    }
+    runs
+}
+
+/// AVX2 byte-run differ (`VICTORY_SHADOW_SIMD=1`): skips equal stretches at
+/// 128 bytes/iter and extracts exact differing runs at 32 bytes/iter via
+/// `_mm256_cmpeq_epi8` + `_mm256_movemask_epi8` + `trailing_zeros`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn changed_runs_avx2(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+    use std::arch::x86_64::*;
+    let n = now.len().min(was.len());
+    let mut runs = Vec::new();
+    let a = now.as_ptr();
+    let b = was.as_ptr();
+    let mut i = 0usize;
+    while i < n {
+        // Fast 128-byte equal-block skip (4×32 B vectors combined with AND).
+        while i + 128 <= n {
+            // SAFETY: `i + 128 <= n <= now.len(), was.len()`.
+            let all_eq = unsafe {
+                let e0 = _mm256_cmpeq_epi8(
+                    _mm256_loadu_si256(a.add(i).cast()),
+                    _mm256_loadu_si256(b.add(i).cast()),
+                );
+                let e1 = _mm256_cmpeq_epi8(
+                    _mm256_loadu_si256(a.add(i + 32).cast()),
+                    _mm256_loadu_si256(b.add(i + 32).cast()),
+                );
+                let e2 = _mm256_cmpeq_epi8(
+                    _mm256_loadu_si256(a.add(i + 64).cast()),
+                    _mm256_loadu_si256(b.add(i + 64).cast()),
+                );
+                let e3 = _mm256_cmpeq_epi8(
+                    _mm256_loadu_si256(a.add(i + 96).cast()),
+                    _mm256_loadu_si256(b.add(i + 96).cast()),
+                );
+                _mm256_movemask_epi8(_mm256_and_si256(_mm256_and_si256(e0, e1), _mm256_and_si256(e2, e3)))
+            };
+            if all_eq != -1 {
+                break;
+            }
+            i += 128;
+        }
+        // Locate first differing byte in 32-byte chunks.
+        while i + 32 <= n {
+            // SAFETY: `i + 32 <= n`.
+            let eq = unsafe {
+                _mm256_movemask_epi8(_mm256_cmpeq_epi8(
+                    _mm256_loadu_si256(a.add(i).cast()),
+                    _mm256_loadu_si256(b.add(i).cast()),
+                ))
+            };
+            let diff = !(eq as u32);
+            if diff != 0 {
+                i += diff.trailing_zeros() as usize;
+                break;
+            }
+            i += 32;
+        }
+        while i < n && now[i] == was[i] {
+            i += 1;
+        }
+        if i >= n {
+            break;
+        }
+        let first = i;
+        // Scan across the differing run in 32-byte chunks.
+        while i + 32 <= n {
+            // SAFETY: `i + 32 <= n`.
+            let eq = unsafe {
+                _mm256_movemask_epi8(_mm256_cmpeq_epi8(
+                    _mm256_loadu_si256(a.add(i).cast()),
+                    _mm256_loadu_si256(b.add(i).cast()),
+                ))
+            } as u32;
+            if eq != 0 {
+                i += eq.trailing_zeros() as usize;
+                break;
+            }
+            i += 32;
+        }
         while i < n && now[i] != was[i] {
             i += 1;
         }
@@ -4696,6 +4930,36 @@ impl Shadow {
             retired: Default::default(),
             stale: Default::default(),
             owned_blocks: std::sync::atomic::AtomicUsize::new(0),
+            announced: AnnouncedWrites::new(),
+        }
+    }
+
+    /// Enrolls this shadow in announcement-driven uploads
+    /// (`VICTORY_ANNOUNCE_UPLOADS=1`) if it belongs to the verified
+    /// CPU-written write-combined buffer class (not placed in-place and never
+    /// declared as a shader write target).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn enroll_announced(&self) -> bool {
+        if self.place.is_some()
+            || !self.write_combined()
+            || self.written.load(Ordering::Relaxed)
+            || self.has_pending.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        self.announced.enroll();
+        true
+    }
+
+    /// Announces a CPU write to `[address, address + len)` on an enrolled
+    /// write-combined buffer so the next refresh uploads only the exact
+    /// announced byte span instead of scanning write-watch pages.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn announce_write(&self, address: usize, len: usize) {
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (address.max(start), address.saturating_add(len).min(end));
+        if from < to {
+            self.announced.announce(from, to);
         }
     }
 
@@ -4797,6 +5061,7 @@ impl Shadow {
         }
         let wc_skip = self.wc_no_readback();
         self.written.store(true, Ordering::Relaxed);
+        self.announced.disable();
         if wc_skip {
             WC_LEFT.fetch_add(clamped, Ordering::Relaxed);
         }
@@ -4845,6 +5110,7 @@ impl Shadow {
         if self.place.is_some() {
             return;
         }
+        self.announced.disable();
         let range = (address, address + len);
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         // With the copy-back on its own thread: counted for this submission
@@ -5677,6 +5943,9 @@ impl Shadow {
         if from >= to {
             return true;
         }
+        if announce_uploads() && self.announced.is_enrolled() {
+            return !self.announced.has_dirty();
+        }
         if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) {
             return false;
         }
@@ -5727,6 +5996,13 @@ impl Shadow {
         if from >= to {
             return NothingNewPrep::Clean;
         }
+        if announce_uploads() && self.announced.is_enrolled() {
+            return if self.announced.has_dirty() {
+                NothingNewPrep::Dirty
+            } else {
+                NothingNewPrep::Clean
+            };
+        }
         if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) {
             return NothingNewPrep::Dirty;
         }
@@ -5772,6 +6048,9 @@ impl Shadow {
         if self.place.is_some() || from >= to {
             return true;
         }
+        if announce_uploads() && self.announced.is_enrolled() {
+            return !self.announced.has_dirty();
+        }
         let Some((sequence, floor)) = self.refresh_floor.get(from, to) else {
             return false;
         };
@@ -5785,6 +6064,9 @@ impl Shadow {
     /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no
     /// shader writes.
     fn update_free(&self, from: usize, to: usize, mode: named::Mode) -> usize {
+        if announce_uploads() && self.announced.is_enrolled() {
+            return self.update_announced(from, to);
+        }
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
             // A single watch page has at most one journal entry. Take that
             // page's answer directly instead of looking up a copied range
@@ -5846,6 +6128,16 @@ impl Shadow {
             return copied;
         }
         self.update_free_whole(from, to)
+    }
+
+    fn update_announced(&self, from: usize, to: usize) -> usize {
+        let spans = self.announced.take_overlapping(from, to);
+        let mut copied = 0usize;
+        for (a, b) in spans {
+            self.copy(a, b);
+            copied += b - a;
+        }
+        copied
     }
 
     fn update_free_whole(&self, from: usize, to: usize) -> usize {
@@ -9549,6 +9841,357 @@ mod parallel_cut_tests {
                 let res_unclipped = super::Shadow::walk_ranged(&mut c, base, (from, to), (start, end), 100, &written, ranged);
                 assert_eq!(res_unclipped, res_walk);
                 assert_eq!(c, a);
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx2_changed_runs_matches_scalar() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        // SAFETY: AVX2 detected above.
+        let run_avx2 = |a: &[u8], b: &[u8]| unsafe { super::changed_runs_avx2(a, b) };
+        for len in [0usize, 1, 7, 15, 31, 32, 33, 63, 64, 127, 128, 129, 255, 512, 4096] {
+            let was: Vec<u8> = (0..len).map(|i| ((i * 37 + 11) & 0xff) as u8).collect();
+            // Identical
+            assert_eq!(run_avx2(&was, &was), super::changed_runs_scalar(&was, &was));
+            // Fully differing
+            let inv: Vec<u8> = was.iter().map(|b| !b).collect();
+            assert_eq!(run_avx2(&inv, &was), super::changed_runs_scalar(&inv, &was));
+            // Alternating bytes
+            let alt: Vec<u8> = was
+                .iter()
+                .enumerate()
+                .map(|(i, &b)| if i & 1 == 0 { b ^ 0x55 } else { b })
+                .collect();
+            assert_eq!(run_avx2(&alt, &was), super::changed_runs_scalar(&alt, &was));
+            // Sparse multi-width diffs across 32/128-byte boundaries
+            if len >= 64 {
+                let mut sparse = was.clone();
+                for &at in &[0, 31, 32, 33, len / 2 - 1, len / 2, len / 2 + 1, len - 1] {
+                    sparse[at] ^= 0x81;
+                }
+                assert_eq!(run_avx2(&sparse, &was), super::changed_runs_scalar(&sparse, &was));
+            }
+        }
+    }
+
+    #[test]
+    fn announced_uploads_clean_fast_path_and_exact_span_copy() {
+        // 1) Pure state-machine test of `AnnouncedWrites`: coalescing, partial
+        //    extraction, and clean fast-path reset.
+        let aw = super::AnnouncedWrites::new();
+        assert!(!aw.is_enrolled());
+        assert!(!aw.has_dirty());
+        aw.enroll();
+        assert!(aw.is_enrolled());
+        assert!(aw.take_overlapping(0x1000, 0x2000).is_empty());
+
+        // Adjacent and overlapping spans coalesce into one sorted range.
+        aw.announce(0x1100, 0x1200);
+        aw.announce(0x1200, 0x1280);
+        aw.announce(0x1180, 0x1240);
+        aw.announce(0x1800, 0x1900);
+        assert!(aw.has_dirty());
+        // Partial query [0x1000, 0x1400) extracts only [0x1100, 0x1280), leaving [0x1800, 0x1900) queued.
+        assert_eq!(aw.take_overlapping(0x1000, 0x1400), vec![(0x1100, 0x1280)]);
+        assert!(aw.has_dirty());
+        // Mid-span split [0x1840, 0x1880) leaves [0x1800, 0x1840) and [0x1880, 0x1900).
+        assert_eq!(aw.take_overlapping(0x1840, 0x1880), vec![(0x1840, 0x1880)]);
+        assert_eq!(aw.take_overlapping(0x1000, 0x2000), vec![(0x1800, 0x1840), (0x1880, 0x1900)]);
+        assert!(!aw.has_dirty());
+
+        // 2) Live `Shadow` integration (if D3D12 adapter is present): verify
+        //    enrollment requires write-combined memory, exact span copy, and
+        //    shader write auto-disables enrollment.
+        let Some(host) = crate::host::host() else { return };
+        let len = 64 << 10;
+        let mut title = vec![0x11u8; len];
+        let base = title.as_mut_ptr() as u64;
+        let Some((buffer, data)) = host.upload_buffer(len as u64) else { return };
+        let shadow = super::Shadow::new(buffer, data, 0, base, len as u64);
+        // Not write-combined yet: enrollment is refused.
+        assert!(!shadow.enroll_announced());
+        // Register as write-combined and reset cached `wc` probe.
+        super::title_memory_write_combined(base as usize, len);
+        shadow.wc.store(0, super::Ordering::Relaxed);
+        assert!(shadow.enroll_announced());
+        // Fill destination with sentinel 0x00 and announce a single 256-byte write.
+        // SAFETY: `data` maps `len` bytes of the upload buffer.
+        unsafe { std::ptr::write_bytes(data, 0x00, len) };
+        title[0x1200..0x1300].fill(0xAB);
+        shadow.announce_write(base as usize + 0x1200, 0x100);
+        let copied = shadow.update_announced(base as usize, base as usize + len);
+        assert_eq!(copied, 0x100, "must copy only the exact announced 256-byte span");
+        // SAFETY: `data` maps `len` bytes of the upload buffer.
+        let got = unsafe { std::slice::from_raw_parts(data, len) };
+        assert!(got[..0x1200].iter().all(|&b| b == 0x00));
+        assert!(got[0x1200..0x1300].iter().all(|&b| b == 0xAB));
+        assert!(got[0x1300..].iter().all(|&b| b == 0x00));
+        // Second refresh with no new announcements copies 0 bytes.
+        assert_eq!(shadow.update_announced(base as usize, base as usize + len), 0);
+        // Declaring a shader write immediately disables announcement mode.
+        shadow.writing(base as usize, 0x100);
+        assert!(!shadow.announced.is_enrolled());
+        super::write_combined_freed(base as usize, len);
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn traversal_announced_uploads() {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC,
+            D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_STATE_COMMON, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ID3D12Resource,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x0020_0000;
+
+        // Part A: Verified write-combined buffer class vs Pluh's current refresh
+        // path, calibrated from `victory-pluh-play-20261203-002409`:
+        // 5,891 refresh checks/frame across write-combined upload memory,
+        // 5,066 clean (86%) and 825 dirty (14%) with 256 B..2 KiB CPU writes.
+        // Measures CPU refresh + submission time AND real D3D12 GPU queue wait!
+        if let Some(host) = crate::host::host() {
+            const TOTAL_BYTES: usize = 32 << 20; // 32 MiB WC upload ring
+            const ITEMS: usize = 5_891;
+            const DIRTY_ITEMS: usize = 825; // 14% dirty, 86% clean
+            // SAFETY: write-watched allocation owned by this benchmark.
+            let mem = unsafe {
+                VirtualAlloc(
+                    std::ptr::null(),
+                    TOTAL_BYTES,
+                    MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                    PAGE_READWRITE,
+                )
+                .cast::<u8>()
+            };
+            assert!(!mem.is_null());
+            let base = mem as usize;
+            super::title_memory_write_combined(base, TOTAL_BYTES);
+            let _tracked = crate::watch::track(base, TOTAL_BYTES, false);
+
+            let (up_stock, ptr_stock) = host.upload_buffer(TOTAL_BYTES as u64).expect("upload stock");
+            let (up_ann, ptr_ann) = host.upload_buffer(TOTAL_BYTES as u64).expect("upload announced");
+            let heap = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_DEFAULT,
+                ..Default::default()
+            };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: TOTAL_BYTES as u64,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let mut dst_gpu: Option<ID3D12Resource> = None;
+            // SAFETY: plain default-heap buffer creation.
+            unsafe {
+                host.device
+                    .CreateCommittedResource(
+                        &heap,
+                        D3D12_HEAP_FLAG_NONE,
+                        &desc,
+                        D3D12_RESOURCE_STATE_COMMON,
+                        None,
+                        &mut dst_gpu,
+                    )
+                    .expect("card buffer");
+            }
+            let dst_gpu = dst_gpu.expect("card buffer");
+            let shadow_stock = super::Shadow::new(up_stock.clone(), ptr_stock, 0, base as u64, TOTAL_BYTES as u64);
+            let shadow_ann = super::Shadow::new(up_ann.clone(), ptr_ann, 0, base as u64, TOTAL_BYTES as u64);
+            assert!(shadow_ann.enroll_announced());
+
+            // Seed initial contents so stock write-watch is primed.
+            // SAFETY: `mem` is `TOTAL_BYTES` committed RW memory.
+            unsafe { std::ptr::write_bytes(mem, 0x3C, TOTAL_BYTES) };
+            let _ = shadow_stock.update(base, TOTAL_BYTES);
+            shadow_ann.announce_write(base, TOTAL_BYTES);
+            let _ = shadow_ann.update_announced(base, base + TOTAL_BYTES);
+
+            // Precompute 5,891 item descriptors (4 KiB stride slots, 256 B..2 KiB dirty writes).
+            let items: Vec<(usize, usize, bool)> = (0..ITEMS)
+                .map(|i| {
+                    let off = (i * 4096) % (TOTAL_BYTES - 4096);
+                    let len = [256usize, 512, 1024, 2048][i & 3];
+                    let dirty = (i * DIRTY_ITEMS) / ITEMS != ((i + 1) * DIRTY_ITEMS) / ITEMS;
+                    (base + off, len, dirty)
+                })
+                .collect();
+
+            let runs: usize = std::env::var("VICTORY_BENCH_RUNS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(15);
+
+            // 1) Stock Pluh refresh path: write-watch query + 4 KiB page copy + D3D12 CopyBufferRegion + GPU wait.
+            let mut stock_cpu_best = f64::INFINITY;
+            let mut stock_gpu_best = f64::INFINITY;
+            let mut stock_bytes = 0usize;
+            for r in 0..=runs {
+                for &(addr, len, dirty) in &items {
+                    if dirty {
+                        // SAFETY: inside committed `mem`.
+                        unsafe { std::ptr::write_bytes(addr as *mut u8, (r as u8).wrapping_add(1), len) };
+                    }
+                }
+                let t_cpu = std::time::Instant::now();
+                let mut copied = 0usize;
+                let mut gpu_ranges = Vec::with_capacity(DIRTY_ITEMS);
+                for &(addr, len, _) in &items {
+                    if !shadow_stock.nothing_new(addr, len) {
+                        let c = shadow_stock.update(addr, len);
+                        copied += c;
+                        if c > 0 {
+                            gpu_ranges.push(((addr - base) as u64, c as u64));
+                        }
+                    }
+                }
+                let list = host.new_list().expect("list");
+                list.keep(&up_stock);
+                list.keep(&dst_gpu);
+                for &(off, sz) in &gpu_ranges {
+                    // SAFETY: valid non-overlapping upload -> GPU copy.
+                    unsafe { list.list.CopyBufferRegion(&dst_gpu, off, &up_stock, off, sz) };
+                }
+                list.close();
+                let cpu_ms = t_cpu.elapsed().as_secs_f64() * 1e3;
+                let t_gpu = std::time::Instant::now();
+                host.execute_sync_internal(&list);
+                let gpu_ms = t_gpu.elapsed().as_secs_f64() * 1e3;
+                if r > 0 {
+                    stock_cpu_best = stock_cpu_best.min(cpu_ms);
+                    stock_gpu_best = stock_gpu_best.min(gpu_ms);
+                    stock_bytes = copied;
+                }
+            }
+
+            // 2) Announcement-driven upload path (`VICTORY_ANNOUNCE_UPLOADS=1`):
+            //    1-atomic clean check + exact announced byte-span copy + D3D12 CopyBufferRegion + GPU wait.
+            let mut ann_cpu_best = f64::INFINITY;
+            let mut ann_gpu_best = f64::INFINITY;
+            let mut ann_bytes = 0usize;
+            for r in 0..=runs {
+                for &(addr, len, dirty) in &items {
+                    if dirty {
+                        // SAFETY: inside committed `mem`.
+                        unsafe { std::ptr::write_bytes(addr as *mut u8, (r as u8).wrapping_add(1), len) };
+                        shadow_ann.announce_write(addr, len);
+                    }
+                }
+                let t_cpu = std::time::Instant::now();
+                let mut copied = 0usize;
+                let mut gpu_ranges = Vec::with_capacity(DIRTY_ITEMS);
+                for &(addr, len, _) in &items {
+                    if shadow_ann.announced.has_dirty() {
+                        let spans = shadow_ann.announced.take_overlapping(addr, addr + len);
+                        for (a, b) in spans {
+                            shadow_ann.copy(a, b);
+                            let sz = b - a;
+                            copied += sz;
+                            gpu_ranges.push(((a - base) as u64, sz as u64));
+                        }
+                    }
+                }
+                let list = host.new_list().expect("list");
+                list.keep(&up_ann);
+                list.keep(&dst_gpu);
+                for &(off, sz) in &gpu_ranges {
+                    // SAFETY: valid non-overlapping upload -> GPU copy.
+                    unsafe { list.list.CopyBufferRegion(&dst_gpu, off, &up_ann, off, sz) };
+                }
+                list.close();
+                let cpu_ms = t_cpu.elapsed().as_secs_f64() * 1e3;
+                let t_gpu = std::time::Instant::now();
+                host.execute_sync_internal(&list);
+                let gpu_ms = t_gpu.elapsed().as_secs_f64() * 1e3;
+                if r > 0 {
+                    ann_cpu_best = ann_cpu_best.min(cpu_ms);
+                    ann_gpu_best = ann_gpu_best.min(gpu_ms);
+                    ann_bytes = copied;
+                }
+            }
+
+            println!(
+                "announced uploads ({ITEMS} checks, {DIRTY_ITEMS} dirty WC writes, best of {runs}):"
+            );
+            println!(
+                "  CPU refresh+submit: stock {stock_cpu_best:6.3} ms -> VICTORY_ANNOUNCE_UPLOADS=1 {ann_cpu_best:6.3} ms  cut {:5.1}% ({:.2}x)",
+                (1.0 - ann_cpu_best / stock_cpu_best) * 100.0,
+                stock_cpu_best / ann_cpu_best,
+            );
+            println!(
+                "  GPU queue wait:     stock {stock_gpu_best:6.3} ms -> VICTORY_ANNOUNCE_UPLOADS=1 {ann_gpu_best:6.3} ms  cut {:5.1}%",
+                (1.0 - ann_gpu_best / stock_gpu_best) * 100.0,
+            );
+            println!(
+                "  Bytes uploaded:     stock {:6.1} KiB -> VICTORY_ANNOUNCE_UPLOADS=1 {:6.1} KiB  cut {:5.1}%",
+                stock_bytes as f64 / 1024.0,
+                ann_bytes as f64 / 1024.0,
+                (1.0 - ann_bytes as f64 / stock_bytes as f64) * 100.0,
+            );
+
+            super::write_combined_freed(base, TOTAL_BYTES);
+            // SAFETY: freeing our VirtualAlloc region after shadows are dropped.
+            drop(shadow_stock);
+            drop(shadow_ann);
+            unsafe { VirtualFree(mem.cast(), 0, MEM_RELEASE) };
+        }
+
+        // Part B: `changed_runs` AVX2 (`VICTORY_SHADOW_SIMD=1`) on 12 MiB/frame
+        // of 4 KiB pages (matching `merge_under_writes` / `land` diff volume).
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            const PAGES: usize = 3072; // 12 MiB
+            const SZ: usize = 4096;
+            let was: Vec<u8> = (0..PAGES * SZ).map(|i| ((i * 29) >> 4) as u8).collect();
+            for (label, dirty_every, diff_bytes) in [
+                ("12 MiB (5% pages dirty, 64 B diff)", 20usize, 64usize),
+                ("12 MiB (50% pages dirty, 256 B diff)", 2usize, 256usize),
+            ] {
+                let mut now = was.clone();
+                for p in (0..PAGES).step_by(dirty_every) {
+                    let off = p * SZ + 1024;
+                    for b in &mut now[off..off + diff_bytes] {
+                        *b ^= 0x5A;
+                    }
+                }
+                let time_diff = |f: fn(&[u8], &[u8]) -> Vec<(usize, usize)>| {
+                    let mut best = f64::INFINITY;
+                    for r in 0..10 {
+                        let t0 = std::time::Instant::now();
+                        let mut count = 0usize;
+                        for p in 0..PAGES {
+                            let s = p * SZ;
+                            count += f(&now[s..s + SZ], &was[s..s + SZ]).len();
+                        }
+                        std::hint::black_box(count);
+                        let ms = t0.elapsed().as_secs_f64() * 1e3;
+                        if r > 0 {
+                            best = best.min(ms);
+                        }
+                    }
+                    best
+                };
+                let scalar_ms = time_diff(super::changed_runs_scalar);
+                let avx2_ms = time_diff(|a, b| {
+                    // SAFETY: AVX2 detected above.
+                    unsafe { super::changed_runs_avx2(a, b) }
+                });
+                println!(
+                    "changed_runs {label}: scalar {scalar_ms:6.3} ms -> VICTORY_SHADOW_SIMD=1 {avx2_ms:6.3} ms  cut {:5.1}% ({:.2}x)",
+                    (1.0 - avx2_ms / scalar_ms) * 100.0,
+                    scalar_ms / avx2_ms,
+                );
             }
         }
     }

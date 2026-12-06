@@ -74,7 +74,7 @@ pub(super) fn lanes(
 }
 
 /// Lanes in a mask, lowest first.
-fn each(mut mask: u16) -> impl Iterator<Item = usize> {
+pub(super) fn each(mut mask: u16) -> impl Iterator<Item = usize> {
     std::iter::from_fn(move || {
         (mask != 0).then(|| {
             let j = mask.trailing_zeros() as usize;

@@ -221,6 +221,17 @@ pub(crate) struct Play {
     /// Add or override a switch, as often as needed: `--set VICTORY_X=1`.
     #[arg(long = "set", value_name = "NAME=VALUE")]
     more: Vec<String>,
+    /// Load overrides from a flat JSON object (`{"VICTORY_X":"1"}`) or
+    /// `NAME=VALUE` lines file (immune to shell comma splitting).
+    #[arg(long = "set-file", value_name = "PATH")]
+    set_file: Vec<PathBuf>,
+    /// Remove a switch from the preset/defaults: `--drop VICTORY_TABLE_MEMO_SLOTS`.
+    #[arg(long = "drop", value_name = "NAME")]
+    drops: Vec<String>,
+    /// Print the resolved effective `VICTORY_*` switches as sorted JSON and exit
+    /// without starting the title.
+    #[arg(long)]
+    pub(crate) print_effective_switches: bool,
     /// Make every shader before the title starts (`whiplash-nvidia preload`, as the
     /// F1 menu's "PRELOAD SHADERS" does): a while, maybe long.
     #[arg(long)]
@@ -487,6 +498,12 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     }
     for (k, v) in o.more.iter().filter_map(|m| m.split_once('=')) {
         s.insert(k.trim().to_owned(), v.trim().to_owned());
+    }
+    for drop_name in &o.drops {
+        let key = drop_name.trim();
+        if !key.is_empty() {
+            s.remove(key);
+        }
     }
     with_paired_water(&mut s);
     // For the menu: what it shows as the current choices.
@@ -765,10 +782,249 @@ fn resolve_exe(target: Option<&Path>, here: &Path) -> Result<PathBuf> {
     }
 }
 
+/// Validates a `NAME=VALUE` switch entry from `--set` or `--set-file`.
+/// Rejects malformed syntax, double-prefixed `VICTORY_VICTORY_*` keys,
+/// comma-smashed key names (PowerShell `-File` pitfalls), and known-invalid
+/// empty values such as `VICTORY_DLSS_PRESET=`.
+fn validate_switch_kv(key: &str, value: &str) -> Result<(String, String)> {
+    let k = key.trim();
+    let v = value.trim();
+    anyhow::ensure!(!k.is_empty(), "empty switch name in --set/--set-file");
+    anyhow::ensure!(
+        !k.contains([',', ';', ' ', '\t']),
+        "invalid switch name `{k}`: contains separator/whitespace (pass one switch per --set or use --set-file)"
+    );
+    anyhow::ensure!(
+        !k.starts_with("VICTORY_VICTORY_"),
+        "invalid double-prefixed switch `{k}`"
+    );
+    anyhow::ensure!(
+        k.starts_with("VICTORY_")
+            && k.bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_'),
+        "invalid switch name `{k}`: expected VICTORY_[A-Z0-9_]+"
+    );
+    if k == "VICTORY_DLSS_PRESET" {
+        anyhow::ensure!(
+            !v.is_empty(),
+            "VICTORY_DLSS_PRESET cannot be empty (use `default` or `--drop VICTORY_DLSS_PRESET`)"
+        );
+    }
+    Ok((k.to_owned(), v.to_owned()))
+}
+
+/// Validates a switch name passed to `--drop`.
+fn validate_drop_name(raw: &str) -> Result<String> {
+    let k = raw.trim();
+    anyhow::ensure!(!k.is_empty(), "empty switch name in --drop");
+    anyhow::ensure!(
+        !k.contains([',', ';', ' ', '\t']),
+        "invalid --drop switch name `{k}`: contains separator/whitespace (repeat --drop per switch)"
+    );
+    anyhow::ensure!(
+        !k.starts_with("VICTORY_VICTORY_"),
+        "invalid double-prefixed --drop switch `{k}`"
+    );
+    anyhow::ensure!(
+        k.starts_with("VICTORY_")
+            && k.bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_'),
+        "invalid --drop switch name `{k}`: expected VICTORY_[A-Z0-9_]+"
+    );
+    Ok(k.to_owned())
+}
+
+/// Unescapes a JSON string starting right after the opening `"` and returns
+/// `(decoded, rest_after_closing_quote)`.
+fn parse_json_string(mut input: &str) -> Result<(String, &str)> {
+    let mut out = String::new();
+    let mut chars = input.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return Ok((out, chars.as_str())),
+            '\\' => {
+                let esc = chars.next().context("unterminated escape in JSON string")?;
+                match esc {
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    '/' => out.push('/'),
+                    'b' => out.push('\u{0008}'),
+                    'f' => out.push('\u{000C}'),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    'u' => {
+                        let hex: String = chars.by_ref().take(4).collect();
+                        anyhow::ensure!(hex.len() == 4, "short \\u escape in JSON string");
+                        let cp = u32::from_str_radix(&hex, 16)
+                            .with_context(|| format!("invalid \\u{hex} escape in JSON string"))?;
+                        let ch = char::from_u32(cp)
+                            .with_context(|| format!("invalid Unicode scalar U+{cp:04X}"))?;
+                        out.push(ch);
+                    }
+                    other => anyhow::bail!("unsupported JSON escape `\\{other}`"),
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    input = "";
+    let _ = input;
+    anyhow::bail!("unterminated JSON string")
+}
+
+/// Parses a flat JSON object `{"VICTORY_A": "1", "VICTORY_B": 2}` or
+/// `NAME=VALUE` lines into validated `(key, value)` pairs.
+fn parse_set_file_text(text: &str) -> Result<Vec<(String, String)>> {
+    let trimmed = text.trim_start_matches('\u{feff}').trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    if let Some(mut rest) = trimmed.strip_prefix('{') {
+        let mut out = Vec::new();
+        loop {
+            rest = rest.trim_start();
+            if let Some(after) = rest.strip_prefix('}') {
+                anyhow::ensure!(after.trim().is_empty(), "trailing content after JSON object");
+                return Ok(out);
+            }
+            rest = rest
+                .strip_prefix('"')
+                .context("expected quoted key in JSON --set-file")?;
+            let (key, after_key) = parse_json_string(rest)?;
+            rest = after_key.trim_start();
+            rest = rest
+                .strip_prefix(':')
+                .context("expected `:` after key in JSON --set-file")?
+                .trim_start();
+            let (value, after_val) = if let Some(str_body) = rest.strip_prefix('"') {
+                parse_json_string(str_body)?
+            } else {
+                let end = rest.find([',', '}', '\r', '\n']).unwrap_or(rest.len());
+                let raw = rest[..end].trim();
+                anyhow::ensure!(!raw.is_empty(), "missing value for `{key}` in JSON --set-file");
+                anyhow::ensure!(
+                    !raw.starts_with('{') && !raw.starts_with('['),
+                    "nested JSON values are not supported for `{key}` in --set-file"
+                );
+                (raw.to_owned(), &rest[end..])
+            };
+            out.push(validate_switch_kv(&key, &value)?);
+            rest = after_val.trim_start();
+            if let Some(after_comma) = rest.strip_prefix(',') {
+                rest = after_comma;
+            } else if let Some(after_brace) = rest.strip_prefix('}') {
+                anyhow::ensure!(
+                    after_brace.trim().is_empty(),
+                    "trailing content after JSON object"
+                );
+                return Ok(out);
+            } else {
+                anyhow::bail!("expected `,` or `}}` in JSON --set-file near `{rest}`");
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (idx, raw) in trimmed.lines().enumerate() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (k, v) = line.split_once('=').with_context(|| {
+            format!("line {}: expected NAME=VALUE in --set-file, got `{line}`", idx + 1)
+        })?;
+        out.push(validate_switch_kv(k, v)?);
+    }
+    Ok(out)
+}
+
+/// Encodes a sorted `BTreeMap<String, String>` as a single-line JSON object.
+fn switches_json(s: &BTreeMap<String, String>) -> String {
+    fn escape(text: &str, out: &mut String) {
+        out.push('"');
+        for c in text.chars() {
+            match c {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+                c => out.push(c),
+            }
+        }
+        out.push('"');
+    }
+    let mut out = String::from("{");
+    for (i, (k, v)) in s.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        escape(k, &mut out);
+        out.push(':');
+        escape(v, &mut out);
+    }
+    out.push('}');
+    out
+}
+
+/// Resolves `--set-file`, `--set`, and `--drop` into a validated copy of `Play`.
+fn resolve_overrides(o: &Play) -> Result<Play> {
+    let mut resolved = o.clone();
+    let mut merged = Vec::new();
+    for path in &o.set_file {
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("reading --set-file {}", path.display()))?;
+        for (k, v) in parse_set_file_text(&text)
+            .with_context(|| format!("parsing --set-file {}", path.display()))?
+        {
+            merged.push(format!("{k}={v}"));
+        }
+    }
+    for raw in &o.more {
+        let (k, v) = raw
+            .split_once('=')
+            .with_context(|| format!("invalid --set `{raw}`: expected NAME=VALUE"))?;
+        let (k, v) = validate_switch_kv(k, v)?;
+        merged.push(format!("{k}={v}"));
+    }
+    let mut drops = Vec::new();
+    for raw in &o.drops {
+        drops.push(validate_drop_name(raw)?);
+    }
+    resolved.more = merged;
+    resolved.drops = drops;
+    resolved.set_file.clear();
+    Ok(resolved)
+}
+
+/// Prints the resolved effective `VICTORY_*` switches as a single-line sorted
+/// JSON object without launching the title or modifying logs/environment.
+pub(crate) fn print_effective_switches(o: &Play) -> Result<()> {
+    let resolved = resolve_overrides(o)?;
+    let program = std::env::current_exe().context("this program's own path")?;
+    let here = program.parent().map(Path::to_path_buf).unwrap_or_default();
+    let menu = if resolved.ignore_saved_settings {
+        Vec::new()
+    } else {
+        home()
+            .ok()
+            .and_then(|h| std::fs::read_to_string(h.join("victory-settings.txt")).ok())
+            .map(|text| parse_menu(&text))
+            .unwrap_or_default()
+    };
+    let streamline = streamline_dir(&here);
+    let (s, _) = settings(&resolved, &menu, streamline.as_deref());
+    println!("{}", switches_json(&s));
+    Ok(())
+}
+
 /// Finds the title, puts the settings into the environment and names the
 /// log file (`VICTORY_LOG_FILE`). Called first thing, before any thread of
 /// ours is started and before logging is set up.
 pub(crate) fn prepare(o: &Play) -> Result<Ready> {
+    let resolved = resolve_overrides(o)?;
+    let o = &resolved;
     let program = std::env::current_exe().context("this program's own path")?;
     let here = program.parent().map(Path::to_path_buf).unwrap_or_default();
     let exe = resolve_exe(o.exe.as_deref(), &here)?;
@@ -880,8 +1136,15 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         println!("Beside this program, loaded in its place by Windows: {} (a mod, e.g. MFG Unlocker).", mods.join(", "));
         format!("# beside victory.exe (mods, loaded instead of Windows' own): {}\n", mods.join(" "))
     };
-    std::fs::write(&log, format!("# console={console} build=release switches: {}\n{mods_line}", line.join(" ")))
-        .with_context(|| format!("writing {}", log.display()))?;
+    let switches_echo = switches_json(&s);
+    std::fs::write(
+        &log,
+        format!(
+            "# console={console} build=release switches: {}\n# EFFECTIVE_SWITCHES_JSON={switches_echo}\n{mods_line}",
+            line.join(" ")
+        ),
+    )
+    .with_context(|| format!("writing {}", log.display()))?;
     println!("Log: {}", log.display());
     s.insert("VICTORY_LOG_FILE".to_owned(), log.to_string_lossy().into_owned());
 
@@ -933,6 +1196,9 @@ fn restart_args(o: &Play, exe: &Path) -> String {
     for more in &o.more {
         args.extend(["--set".to_owned(), quoted(more)]);
     }
+    for drop_name in &o.drops {
+        args.extend(["--drop".to_owned(), quoted(drop_name)]);
+    }
     args.join(" ")
 }
 
@@ -964,8 +1230,42 @@ mod tests {
             rtx5080: false,
             ignore_saved_settings: false,
             more: Vec::new(),
+            set_file: Vec::new(),
+            drops: Vec::new(),
+            print_effective_switches: false,
             preload: false,
         }
+    }
+
+    #[test]
+    fn switch_validation_and_set_file_catch_harness_bugs() {
+        // Double-prefixed and comma-smashed names are rejected.
+        assert!(validate_switch_kv("VICTORY_VICTORY_JOIN_PARTS", "8").is_err());
+        assert!(validate_switch_kv("VICTORY_A,VICTORY_B", "1").is_err());
+        assert!(validate_switch_kv("VICTORY_DLSS_PRESET", "").is_err());
+        assert!(validate_drop_name("VICTORY_A,VICTORY_B").is_err());
+        assert!(validate_drop_name("VICTORY_VICTORY_X").is_err());
+
+        // Valid JSON and KEY=VALUE set-files parse cleanly.
+        let json_pairs = parse_set_file_text(
+            r#"{"VICTORY_SPLIT_DISPATCH": "1", "VICTORY_FRAME_LOG_PICTURE": 1, "VICTORY_DLSS_PRESET": "K"}"#,
+        )
+        .unwrap();
+        assert_eq!(json_pairs.len(), 3);
+        assert_eq!(json_pairs[0], ("VICTORY_SPLIT_DISPATCH".into(), "1".into()));
+        assert_eq!(json_pairs[2], ("VICTORY_DLSS_PRESET".into(), "K".into()));
+
+        let kv_pairs = parse_set_file_text("# comment\nVICTORY_HIDDEN_WINDOW=1\nVICTORY_FPS=30\n").unwrap();
+        assert_eq!(kv_pairs.len(), 2);
+
+        // --drop removes a preset switch and switches_json round-trips cleanly.
+        let mut o = options();
+        o.drops.push("VICTORY_SPLIT_DISPATCH".to_owned());
+        let (s, _) = settings(&o, &[], None);
+        assert!(!s.contains_key("VICTORY_SPLIT_DISPATCH"));
+        let encoded = switches_json(&s);
+        let decoded = parse_set_file_text(&encoded).unwrap();
+        assert_eq!(decoded.len(), s.len());
     }
 
     #[test]

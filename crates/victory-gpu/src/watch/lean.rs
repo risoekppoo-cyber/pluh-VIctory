@@ -20,6 +20,8 @@
 use std::sync::atomic::AtomicU64;
 #[cfg(feature = "diagnostics")]
 use std::sync::atomic::Ordering::Relaxed;
+#[cfg(test)]
+use crate::watch::HookKey as _;
 
 /// Whether the levers are on (`VICTORY_GUARDS_LEAN=1`; off unless asked
 /// for, or flipped while the title runs by `VICTORY_AB`): [`one_hold`],
@@ -37,9 +39,9 @@ pub(super) fn on() -> bool {
 #[cfg(test)]
 thread_local! {
     /// [`on`], for this thread (`None`: the switch).
-    pub(super) static ON_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(super) static ON_IN_TEST: crate::watch::Hook<Option<bool>> = const { crate::watch::Hook::new(None) };
     /// This thread's takes of the guards' lock.
-    pub(super) static TAKES_IN_TEST: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    pub(super) static TAKES_IN_TEST: crate::watch::Hook<u32> = const { crate::watch::Hook::new(0) };
 }
 
 /// Lever (a), one take of the lock when [`super::guard`] has nothing to ask
@@ -243,9 +245,9 @@ thread_local! {
     /// Called by this thread's write faults at their stages.
     pub(super) static FAULT_PAUSE: std::cell::RefCell<Option<Box<dyn FnMut(u8)>>> = const { std::cell::RefCell::new(None) };
     /// [`LOOK`], for this thread's faults.
-    pub(super) static LOOK_IN_TEST: std::cell::Cell<Option<std::time::Duration>> = const { std::cell::Cell::new(None) };
+    pub(super) static LOOK_IN_TEST: crate::watch::Hook<Option<std::time::Duration>> = const { crate::watch::Hook::new(None) };
     /// This thread's opens by [`open_one`] with no list.
-    pub(super) static ONE_BLOCK_IN_TEST: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    pub(super) static ONE_BLOCK_IN_TEST: crate::watch::Hook<u32> = const { crate::watch::Hook::new(0) };
 }
 
 #[cfg(test)]
@@ -365,6 +367,7 @@ mod tests {
     use super::super::tests::two_views;
     use super::super::{BLOCK, PAGE, guard};
     use super::{ON_IN_TEST, TAKES_IN_TEST};
+    use crate::watch::HookKey as _;
     #[cfg(feature = "diagnostics")]
     use super::{N, counts};
 

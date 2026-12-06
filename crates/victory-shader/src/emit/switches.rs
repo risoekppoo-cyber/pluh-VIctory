@@ -11,6 +11,7 @@ pub const KEYED: &[&str] = &[
     "VICTORY_NAN_ORIGIN",
     "VICTORY_NAN_GUARD",
     "VICTORY_WAVE_PAIRS_ONE",
+    "VICTORY_WAVE_LOCAL_ORDER",
 ];
 
 #[cfg(test)]
@@ -120,4 +121,20 @@ pub(crate) fn nan_guard() -> u8 {
         Some("2") => 2,
         _ => 0,
     }
+}
+
+/// `VICTORY_WAVE_LOCAL_ORDER=1` (unset: off, as before): a console wave64
+/// compute program on a host of 32-lane waves that only the local-wave form
+/// takes as the allocation idiom (`lower::with_local_waves`: the first asking
+/// lane adds the wave's count to a counter with an atomic, every asking lane
+/// takes the old value plus `v_mbcnt` of the lanes below it) is first tried in
+/// the forms that keep the console wave whole: the paired form, then the
+/// wave-wide branches. In the local form each 32-lane half reserves its own
+/// slots with an atomic of its own, so which half gets the lower slots is
+/// whichever reaches the counter first: every lane still gets a slot of its
+/// own, but not the console's (lane t's slot is base + t only when the lower
+/// half wins). The local form stays the fallback where neither exact form
+/// translates the program. Part of the translation.
+pub fn wave_local_order() -> bool {
+    on("VICTORY_WAVE_LOCAL_ORDER")
 }

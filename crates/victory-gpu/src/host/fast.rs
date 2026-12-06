@@ -658,3 +658,70 @@ pub(crate) mod cost;
 
 #[cfg(test)]
 mod tests;
+
+/// The host side's CPU planning as `crate::microbench` times it: no state of
+/// a running title is read or changed here, and nothing calls it at run time.
+pub(crate) mod bench {
+    use super::Plan;
+    use crate::host::card_steps::{self, Does};
+
+    /// A fast front pass's claims ([`Plan::new`], or [`Plan::by_cost`] if
+    /// `by_cost`), flattened: the items in claim order, how many are long,
+    /// how many claims.
+    pub(crate) fn front_plan(weights: &[u64], threads: usize, by_cost: bool) -> (Vec<usize>, usize, usize) {
+        let plan = if by_cost { Plan::by_cost(weights, threads) } else { Plan::new(weights.iter().copied(), threads) };
+        let claims = plan.claims();
+        let mut order = Vec::with_capacity(plan.order.len());
+        for c in 0..claims {
+            order.extend_from_slice(plan.claim(c));
+        }
+        (order, plan.long, claims)
+    }
+
+    /// A step as the card-step plan sees it.
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) enum Step {
+        Copy { dst: usize, src: usize, len: usize, asked: bool },
+        Fill { src: usize, len: usize, asked: bool, to: bool },
+        Read { from: usize, to: usize, asked: bool },
+        Placed { dst: usize, src: usize, len: usize },
+    }
+
+    /// Steps made ready for the plan once, so that the plan alone is timed.
+    pub(crate) struct Steps(Vec<Does>);
+
+    impl Steps {
+        pub(crate) fn new(steps: &[Step]) -> Steps {
+            Steps(
+                steps
+                    .iter()
+                    .map(|s| match *s {
+                        Step::Copy { dst, src, len, asked } => Does::Copy { dst, src, len, asked },
+                        Step::Fill { src, len, asked, to } => Does::Fill { src, len, asked, to },
+                        Step::Read { from, to, asked } => Does::Read { from, to, asked },
+                        Step::Placed { dst, src, len } => Does::Placed { dst, src, len },
+                    })
+                    .collect(),
+            )
+        }
+    }
+
+    /// The card-step plan with every dependency looked at
+    /// (`card_steps::plan_dependencies`): the steps done on the card, each
+    /// with its level, or why not.
+    pub(crate) fn card_plan(steps: &Steps, stage: u32, by_order: bool) -> Result<Vec<(usize, u32)>, &'static str> {
+        card_steps::plan_dependencies(&steps.0, stage, by_order, &mut None)
+    }
+
+    /// [`card_plan`] as `VICTORY_CARD_PLAN_FAST=1` does it
+    /// (`card_steps::plan_dependencies_fast`): the same result.
+    pub(crate) fn card_plan_fast(steps: &Steps, stage: u32, by_order: bool) -> Result<Vec<(usize, u32)>, &'static str> {
+        card_steps::plan_dependencies_fast(&steps.0, stage, by_order, &mut None)
+    }
+
+    /// The short way for fills apart from all else
+    /// (`card_steps::independent_fills`); `None` where it does not apply.
+    pub(crate) fn independent_fills(steps: &Steps, allow_placed: bool) -> Option<Vec<(usize, u32)>> {
+        card_steps::independent_fills(&steps.0, allow_placed)
+    }
+}

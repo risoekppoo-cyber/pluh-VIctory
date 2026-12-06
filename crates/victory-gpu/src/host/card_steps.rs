@@ -353,7 +353,7 @@ pub(super) fn copied_read(copies: &[Writer], runs: &[&HostList]) -> bool {
 /// What a step of a submission does to title memory, as the plan sees it.
 /// `asked`: flights in the air stop it from being done on the CPU now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Does {
+pub(super) enum Does {
     Copy { dst: usize, src: usize, len: usize, asked: bool },
     /// `to`: its memory can be given the bytes on the card.
     Fill { src: usize, len: usize, asked: bool, to: bool },
@@ -406,13 +406,16 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
     {
         return Ok(steps);
     }
+    if card_plan_fast() {
+        return plan_dependencies_fast(does, stage, by_order, behind);
+    }
     plan_dependencies(does, stage, by_order, behind)
 }
 
 /// All selected fills can run at level zero when there are no CPU copies
 /// and none of them read what a placed copy writes. Let the general planner
 /// handle overlaps, refusals, and placing the submission split.
-fn independent_fills(does: &[Does], allow_placed: bool) -> Option<Vec<(usize, u32)>> {
+pub(super) fn independent_fills(does: &[Does], allow_placed: bool) -> Option<Vec<(usize, u32)>> {
     let mut steps = Vec::new();
     let mut placed = Vec::new();
     for (i, step) in does.iter().enumerate() {
@@ -437,7 +440,7 @@ fn independent_fills(does: &[Does], allow_placed: bool) -> Option<Vec<(usize, u3
     Some(steps)
 }
 
-fn plan_dependencies(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, usize)>) -> Result<Vec<(usize, u32)>, &'static str> {
+pub(super) fn plan_dependencies(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, usize)>) -> Result<Vec<(usize, u32)>, &'static str> {
     let takes = |d: &Does| match *d {
         Does::Copy { .. } if stage < 2 => Err("a buffer copy (VICTORY_CARD_STEPS=2 does it on the card)"),
         Does::Fill { to: false, .. } => Err("a fill of memory the card cannot be given the bytes of"),
@@ -572,6 +575,524 @@ fn plan_dependencies(does: &[Does], stage: u32, by_order: bool, behind: &mut Opt
         out_rw.push((r, w));
     }
     Ok(out)
+}
+
+/// Whether [`plan`] uses [`plan_dependencies_fast`] (`VICTORY_CARD_PLAN_FAST=1`; off: the
+/// planner above, [`plan_dependencies`]). Same steps, levels, refusals and `behind`.
+///
+/// Why: the levels of [`plan_dependencies`] look at every earlier step for each copy, and at
+/// every earlier copy for each fill: with the 2,800 fills, 640 copies and 400 reads of a frame
+/// about 4 million range pairs, 2.1 ms of the submitting thread (cpu_microbench
+/// `card_plan_frame`, dev-iter).
+fn card_plan_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_CARD_PLAN_FAST"))
+}
+
+/// The ends of ranges as [`meet`] sees them, on one line of whole numbers: a range `[a, b)`
+/// with bytes is its inside `2a + 1 ..= 2b - 1`, an empty one at `x` the number `2x`. Two
+/// ranges meet exactly when these share a number, unless both are empty (empty ranges never
+/// meet one another; [`PlanTree`]s keep them apart).
+#[derive(Clone, Copy)]
+struct Span(u128, u128);
+
+impl Span {
+    fn of((from, to): (usize, usize)) -> Span {
+        if from < to {
+            Span(2 * from as u128 + 1, 2 * to as u128 - 1)
+        } else {
+            // (`from > to` cannot come from a step's `src + len`.)
+            Span(2 * from as u128, 2 * from as u128)
+        }
+    }
+
+    fn empty(self) -> bool {
+        self.0 == self.1 && self.0.is_multiple_of(2)
+    }
+}
+
+/// Every end of a [`Span`] the plan looks at, sorted once: a span is the run of places
+/// between its ends' places.
+struct Ends(Vec<u128>);
+
+impl Ends {
+    fn at(&self, v: u128) -> usize {
+        self.0.binary_search(&v).expect("every end is collected")
+    }
+
+    fn cells(&self, s: Span) -> (usize, usize) {
+        (self.at(s.0), self.at(s.1))
+    }
+}
+
+/// The highest value given to any place of a run, over runs of [`Ends`]' places: `tag` what
+/// is given to all of a node's places, `sub` the most given to any of them.
+struct PlanTree {
+    n: usize,
+    tag: Vec<u32>,
+    sub: Vec<u32>,
+}
+
+impl PlanTree {
+    fn new(n: usize) -> PlanTree {
+        let size = 4 * n.max(1);
+        PlanTree { n, tag: vec![0; size], sub: vec![0; size] }
+    }
+
+    fn give(&mut self, (l, r): (usize, usize), v: u32) {
+        if v > 0 {
+            self.give_at(1, 0, self.n - 1, l, r, v);
+        }
+    }
+
+    fn give_at(&mut self, node: usize, nl: usize, nr: usize, l: usize, r: usize, v: u32) {
+        if r < nl || nr < l {
+            return;
+        }
+        self.sub[node] = self.sub[node].max(v);
+        if l <= nl && nr <= r {
+            self.tag[node] = self.tag[node].max(v);
+            return;
+        }
+        let mid = nl + (nr - nl) / 2;
+        self.give_at(2 * node, nl, mid, l, r, v);
+        self.give_at(2 * node + 1, mid + 1, nr, l, r, v);
+    }
+
+    fn most(&self, (l, r): (usize, usize)) -> u32 {
+        self.most_at(1, 0, self.n - 1, l, r)
+    }
+
+    fn most_at(&self, node: usize, nl: usize, nr: usize, l: usize, r: usize) -> u32 {
+        if r < nl || nr < l || self.sub[node] == 0 {
+            return 0;
+        }
+        if l <= nl && nr <= r {
+            return self.sub[node];
+        }
+        let mid = nl + (nr - nl) / 2;
+        self.tag[node]
+            .max(self.most_at(2 * node, nl, mid, l, r))
+            .max(self.most_at(2 * node + 1, mid + 1, nr, l, r))
+    }
+}
+
+/// `ranges` (sorted, apart) with `r` joined in where it overlaps or touches, as
+/// `join_ranges(ranges, [r])` leaves them for [`touches`], without sorting all again.
+fn join_one(ranges: &mut Vec<(usize, usize)>, r: (usize, usize)) {
+    if r.0 >= r.1 {
+        return;
+    }
+    let lo = ranges.partition_point(|x| x.1 < r.0);
+    let hi = ranges.partition_point(|x| x.0 <= r.1);
+    if lo == hi {
+        ranges.insert(lo, r);
+        return;
+    }
+    let joined = (ranges[lo].0.min(r.0), ranges[hi - 1].1.max(r.1));
+    ranges.splice(lo..hi, [joined]);
+}
+
+/// Iterative bottom-up segment tree for range-chmax (`give`) and range-max (`most`)
+/// over half-open elementary intervals `[l, r)`. Because `max` is commutative and
+/// associative, no lazy push-down is needed: every strict ancestor of any covered
+/// decomposition node is an ancestor of `l` or `r - 1`.
+///
+/// Each node packs `[tag, sub]` in 8 bytes so both fields share one cache line.
+struct IterMaxTree {
+    size: usize,
+    nodes: Vec<[u32; 2]>,
+}
+
+impl IterMaxTree {
+    fn reset(&mut self, n: usize) {
+        let size = n.max(1).next_power_of_two();
+        self.size = size;
+        let need = 2 * size;
+        if self.nodes.len() < need {
+            self.nodes.resize(need, [0, 0]);
+        }
+        self.nodes[..need].fill([0, 0]);
+    }
+
+    #[inline]
+    fn give(&mut self, l: usize, r: usize, v: u32) {
+        if l >= r || v == 0 {
+            return;
+        }
+        let (mut a, mut b) = (l + self.size, r + self.size);
+        let (mut pa, mut pb) = (a >> 1, (b - 1) >> 1);
+        while a < b {
+            if (a & 1) != 0 {
+                let n = &mut self.nodes[a];
+                if v > n[0] {
+                    n[0] = v;
+                }
+                if v > n[1] {
+                    n[1] = v;
+                }
+                a += 1;
+            }
+            if (b & 1) != 0 {
+                b -= 1;
+                let n = &mut self.nodes[b];
+                if v > n[0] {
+                    n[0] = v;
+                }
+                if v > n[1] {
+                    n[1] = v;
+                }
+            }
+            a >>= 1;
+            b >>= 1;
+        }
+        while pa > 0 {
+            if v > self.nodes[pa][1] {
+                self.nodes[pa][1] = v;
+            }
+            if v > self.nodes[pb][1] {
+                self.nodes[pb][1] = v;
+            }
+            pa >>= 1;
+            pb >>= 1;
+        }
+    }
+
+    #[inline]
+    fn most(&self, l: usize, r: usize) -> u32 {
+        if l >= r || self.nodes[1][1] == 0 {
+            return 0;
+        }
+        let (mut a, mut b) = (l + self.size, r + self.size);
+        let (mut pa, mut pb) = (a >> 1, (b - 1) >> 1);
+        let mut ans = 0u32;
+        while a < b {
+            if (a & 1) != 0 {
+                let s = self.nodes[a][1];
+                if s > ans {
+                    ans = s;
+                }
+                a += 1;
+            }
+            if (b & 1) != 0 {
+                b -= 1;
+                let s = self.nodes[b][1];
+                if s > ans {
+                    ans = s;
+                }
+            }
+            a >>= 1;
+            b >>= 1;
+        }
+        while pa > 0 {
+            let ta = self.nodes[pa][0];
+            let tb = self.nodes[pb][0];
+            if ta > ans {
+                ans = ta;
+            }
+            if tb > ans {
+                ans = tb;
+            }
+            pa >>= 1;
+            pb >>= 1;
+        }
+        ans
+    }
+}
+
+/// Reusable per-thread scratch buffers so [`plan_dependencies_fast`] avoids
+/// per-frame heap allocations on the submitting thread.
+#[derive(Default)]
+struct FastPlanScratch {
+    taken: Vec<bool>,
+    remaining: Vec<(usize, (usize, usize), (usize, usize))>,
+    more: Vec<usize>,
+    read: Vec<(usize, usize)>,
+    written: Vec<(usize, usize)>,
+    wave_reads: Vec<(usize, usize)>,
+    wave_writes: Vec<(usize, usize)>,
+    behind: Vec<(usize, usize)>,
+    coords: Vec<usize>,
+    copy_w: IterMaxTree,
+    all_r: IterMaxTree,
+}
+
+impl Default for IterMaxTree {
+    fn default() -> Self {
+        Self { size: 1, nodes: Vec::new() }
+    }
+}
+
+thread_local! {
+    static FAST_PLAN_SCRATCH: std::cell::RefCell<FastPlanScratch> =
+        std::cell::RefCell::new(FastPlanScratch::default());
+}
+
+/// Maps a non-empty `[a, b)` onto the half-open range of elementary intervals
+/// `[k_lo, k_hi)` over sorted distinct copy-write endpoints `coords` that `[a, b)`
+/// overlaps. Returns `(0, 0)` if `a >= b` or `[a, b)` lies outside `coords`.
+#[inline]
+fn overlap_intervals(coords: &[usize], (a, b): (usize, usize)) -> (usize, usize) {
+    let m = coords.len();
+    if m < 2 || a >= b || b <= coords[0] || a >= coords[m - 1] {
+        return (0, 0);
+    }
+    let lo = coords.partition_point(|&x| x <= a);
+    let hi = coords.partition_point(|&x| x < b);
+    let k_lo = lo.saturating_sub(1);
+    let k_hi = hi.min(m - 1);
+    if k_lo < k_hi { (k_lo, k_hi) } else { (0, 0) }
+}
+
+/// [`plan_dependencies`] with its levels found through L1-resident iterative
+/// segment trees over copy-write endpoints instead of checking every pair of
+/// steps (`VICTORY_CARD_PLAN_FAST=1`): `O(n log c)` where `c` is the number of
+/// taken copies, vs `O(n^2)` in [`plan_dependencies`].
+///
+/// The same result, errors and `behind` for every input (tests `fast_plan_*`).
+/// If any taken step has a zero-length range (rare), falls back to the 5-tree
+/// half-integer [`PlanTree`] path to preserve exact empty-range semantics.
+pub(super) fn plan_dependencies_fast(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, usize)>) -> Result<Vec<(usize, u32)>, &'static str> {
+    FAST_PLAN_SCRATCH.with(|cell| {
+        let mut s = cell.borrow_mut();
+        plan_dependencies_fast_with(does, stage, by_order, behind, &mut s)
+    })
+}
+
+fn plan_dependencies_fast_with(
+    does: &[Does],
+    stage: u32,
+    by_order: bool,
+    behind_out: &mut Option<(usize, usize)>,
+    s: &mut FastPlanScratch,
+) -> Result<Vec<(usize, u32)>, &'static str> {
+    let takes = |d: &Does| match *d {
+        Does::Copy { .. } if stage < 2 => Err("a buffer copy (VICTORY_CARD_STEPS=2 does it on the card)"),
+        Does::Fill { to: false, .. } => Err("a fill of memory the card cannot be given the bytes of"),
+        _ => Ok(()),
+    };
+    s.taken.clear();
+    s.taken.resize(does.len(), false);
+    s.remaining.clear();
+    s.more.clear();
+    s.read.clear();
+    s.written.clear();
+    let mut count = 0usize;
+    let mut has_placed = false;
+    for (i, d) in does.iter().enumerate() {
+        match *d {
+            Does::Run => return Err("a step of ours runs"),
+            Does::Read { asked: true, .. } => return Err("a texture reads it"),
+            Does::Copy { asked: true, .. } | Does::Fill { asked: true, .. } => s.more.push(i),
+            Does::Copy { dst, src, len, asked: false } => {
+                s.remaining.push((i, (src, src + len), (dst, dst + len)));
+            }
+            Does::Fill { src, len, asked: false, to: true } => {
+                s.remaining.push((i, (src, src + len), (0, 0)));
+            }
+            Does::Placed { .. } => has_placed = true,
+            _ => {}
+        }
+    }
+    while !s.more.is_empty() {
+        s.wave_reads.clear();
+        s.wave_writes.clear();
+        for &i in &s.more {
+            takes(&does[i])?;
+            s.taken[i] = true;
+            count += 1;
+            if let Some((r, w)) = reads_writes(&does[i]) {
+                if w.0 < w.1 && meet(r, w) {
+                    return Err("a copy onto itself");
+                }
+                if r.0 < r.1 {
+                    s.wave_reads.push(r);
+                }
+                if w.0 < w.1 {
+                    s.wave_writes.push(w);
+                }
+            }
+        }
+        s.more.clear();
+        if count > MOST {
+            return Err("too many steps depend on it");
+        }
+        // Compact newly added ranges for incremental matching and merge into totals.
+        s.wave_reads.sort_unstable();
+        super::compact_sorted_ranges(&mut s.wave_reads);
+        s.wave_writes.sort_unstable();
+        super::compact_sorted_ranges(&mut s.wave_writes);
+        if !s.wave_reads.is_empty() {
+            join_ranges(&mut s.read, s.wave_reads.iter().copied());
+        }
+        if !s.wave_writes.is_empty() {
+            join_ranges(&mut s.written, s.wave_writes.iter().copied());
+        }
+        if s.remaining.is_empty() || (s.wave_reads.is_empty() && s.wave_writes.is_empty()) {
+            break;
+        }
+        let has_w = !s.wave_writes.is_empty();
+        let has_r = !s.wave_reads.is_empty();
+        let mut keep = 0usize;
+        for idx in 0..s.remaining.len() {
+            let (i, r, w) = s.remaining[idx];
+            let hit = (has_w && (touched(&s.wave_writes, r) || (w.0 < w.1 && touched(&s.wave_writes, w))))
+                || (has_r && w.0 < w.1 && touched(&s.wave_reads, w));
+            if hit {
+                s.more.push(i);
+            } else {
+                s.remaining[keep] = (i, r, w);
+                keep += 1;
+            }
+        }
+        s.remaining.truncate(keep);
+    }
+    if has_placed {
+        for (p, d) in does.iter().enumerate() {
+            if let Does::Placed { dst, src, len } = *d
+                && (touched(&s.read, (dst, dst + len))
+                    || touched(&s.written, (dst, dst + len))
+                    || touched(&s.written, (src, src + len)))
+            {
+                let (to, from) = ((dst, dst + len), (src, src + len));
+                let in_the_way = |i: usize| {
+                    reads_writes(&does[i])
+                        .is_some_and(|(r, w)| meet(r, to) || w.0 < w.1 && (meet(w, to) || meet(w, from)))
+                };
+                let found = (p + 1..does.len()).find(|&i| s.taken[i] && in_the_way(i));
+                *behind_out = found.map(|i| (p, i));
+                if !by_order || found.is_some() {
+                    return Err(BEHIND_PLACED);
+                }
+            }
+        }
+    }
+    s.behind.clear();
+    let mut copy_count = 0usize;
+    let mut has_empty = false;
+    s.coords.clear();
+    for (i, d) in does.iter().enumerate() {
+        if s.taken[i] {
+            if let Some((r, w)) = reads_writes(d) {
+                if r.0 == r.1 || (w.0 == w.1 && w.0 != 0) {
+                    has_empty = true;
+                }
+                if w.0 < w.1 {
+                    join_one(&mut s.behind, w);
+                    s.coords.push(w.0);
+                    s.coords.push(w.1);
+                    copy_count += 1;
+                }
+            }
+            continue;
+        }
+        if !s.behind.is_empty() {
+            match *d {
+                Does::Read { from, to, .. } if touched(&s.behind, (from, to)) => {
+                    return Err("a texture or expanded vertices read what it writes");
+                }
+                Does::Fill { src, len, .. } if touched(&s.behind, (src, src + len)) => {
+                    return Err("a fill of memory the card cannot be given the bytes of reads what it writes");
+                }
+                _ => {}
+            }
+        }
+    }
+    // Zero copies taken: every remaining taken step is a fill at level 0.
+    if copy_count == 0 && !has_empty {
+        let mut out = Vec::with_capacity(count);
+        for (i, d) in does.iter().enumerate() {
+            if s.taken[i] && reads_writes(d).is_some() {
+                out.push((i, 0));
+            }
+        }
+        return Ok(out);
+    }
+    if has_empty {
+        return Ok(levels_with_empty_spans(does, &s.taken));
+    }
+    // Fast path (99.99% of frames): all taken reads and copy writes are non-empty,
+    // and fills have `w = (0, 0)` which meets nothing. Compress ONLY the copy-write
+    // endpoints (`2 * copy_count` usizes) so both iterative segment trees fit in L1.
+    s.coords.sort_unstable();
+    s.coords.dedup();
+    let intervals = s.coords.len().saturating_sub(1);
+    s.copy_w.reset(intervals);
+    s.all_r.reset(intervals);
+    let mut out: Vec<(usize, u32)> = Vec::with_capacity(count);
+    for (i, d) in does.iter().enumerate() {
+        if !s.taken[i] {
+            continue;
+        }
+        let Some((r, w)) = reads_writes(d) else {
+            continue;
+        };
+        let (rl, rr) = overlap_intervals(&s.coords, r);
+        if w.0 < w.1 {
+            // Exact endpoints are guaranteed to exist in `s.coords`.
+            let wl = s.coords.binary_search(&w.0).expect("copy write start");
+            let wr = s.coords.binary_search(&w.1).expect("copy write end");
+            let level = s
+                .copy_w
+                .most(rl, rr)
+                .max(s.copy_w.most(wl, wr))
+                .max(s.all_r.most(wl, wr));
+            let given = level + 1;
+            s.copy_w.give(wl, wr, given);
+            s.all_r.give(rl, rr, given);
+            out.push((i, level));
+        } else {
+            // Fill: `w = (0, 0)` meets nothing, so it depends only on earlier copy writes.
+            let level = s.copy_w.most(rl, rr);
+            s.all_r.give(rl, rr, level + 1);
+            out.push((i, level));
+        }
+    }
+    Ok(out)
+}
+
+/// Exact fallback when any taken step carries a zero-length range (rare): uses
+/// half-integer `Span` coordinates so empty ranges meet enclosing non-empty
+/// ranges without meeting each other.
+fn levels_with_empty_spans(does: &[Does], taken: &[bool]) -> Vec<(usize, u32)> {
+    let steps: Vec<(usize, Span, Span, bool)> = (0..does.len())
+        .filter(|&i| taken[i])
+        .filter_map(|i| reads_writes(&does[i]).map(|(r, w)| (i, Span::of(r), Span::of(w), w.0 < w.1)))
+        .collect();
+    let mut ends: Vec<u128> = steps.iter().flat_map(|&(_, r, w, _)| [r.0, r.1, w.0, w.1]).collect();
+    ends.sort_unstable();
+    ends.dedup();
+    let ends = Ends(ends);
+    let n = ends.0.len();
+    let (mut copy_w, mut all_r, mut empty_r, mut empty_w, mut copy_r) =
+        (PlanTree::new(n), PlanTree::new(n), PlanTree::new(n), PlanTree::new(n), PlanTree::new(n));
+    let mut out: Vec<(usize, u32)> = Vec::with_capacity(steps.len());
+    for &(i, r, w, writes) in &steps {
+        let (rc, wc) = (ends.cells(r), ends.cells(w));
+        let level = if writes {
+            let mut most = copy_w.most(rc).max(copy_w.most(wc)).max(all_r.most(wc)).max(empty_r.most(wc));
+            if !r.empty() {
+                most = most.max(empty_w.most(rc));
+            }
+            most.max(empty_w.most(wc))
+        } else {
+            copy_w.most(rc).max(copy_w.most(wc)).max(copy_r.most(wc))
+        };
+        let given = level + 1;
+        if r.empty() {
+            empty_r.give(rc, given);
+        } else {
+            all_r.give(rc, given);
+        }
+        if writes {
+            copy_w.give(wc, given);
+            copy_r.give(rc, given);
+        } else if w.empty() && w.0 != 0 {
+            empty_w.give(wc, given);
+        }
+        out.push((i, level));
+    }
+    out
 }
 
 /// Whether a refresh of `does` brings a host copy other than `shadow` up to
@@ -1830,5 +2351,198 @@ mod placed_wait_tests {
         assert_eq!(parse_placed_wait(Some("0")), PlacedWait::Off);
         assert_eq!(parse_placed_wait(Some("1")), PlacedWait::Narrow);
         assert_eq!(parse_placed_wait(Some(" refuse ")), PlacedWait::Refuse);
+    }
+}
+
+/// `VICTORY_CARD_PLAN_FAST`: [`plan_dependencies_fast`] gives what [`plan_dependencies`] gives,
+/// result, error and `behind`, for every input tried.
+#[cfg(test)]
+mod fast_plan_tests {
+    use super::*;
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n.max(1)
+        }
+        fn chance(&mut self, percent: u64) -> bool {
+            self.below(100) < percent
+        }
+    }
+
+    /// Both planners on `does` in every stage and order, from the same `behind`.
+    fn same(does: &[Does]) -> usize {
+        let mut planned = 0;
+        for stage in 0..=2 {
+            for by_order in [false, true] {
+                for start in [None, Some((usize::MAX, 7))] {
+                    let (mut slow_behind, mut fast_behind) = (start, start);
+                    let slow = plan_dependencies(does, stage, by_order, &mut slow_behind);
+                    let fast = plan_dependencies_fast(does, stage, by_order, &mut fast_behind);
+                    assert_eq!(fast, slow, "stage {stage} by_order {by_order}: {does:?}");
+                    assert_eq!(fast_behind, slow_behind, "behind, stage {stage} by_order {by_order}: {does:?}");
+                    planned += usize::from(slow.is_ok_and(|o| o.iter().any(|&(_, l)| l > 0)));
+                }
+            }
+        }
+        planned
+    }
+
+    /// The microbenchmark's frame (`tests/cpu_microbench.rs`, `card_frame`), `scale` of it.
+    fn frame(rng: &mut Rng, scale: usize) -> Vec<Does> {
+        const A: usize = 0x1_0000_0000;
+        const B: usize = 0x2_0000_0000;
+        const C: usize = 0x3_0000_0000;
+        const D: usize = 0x4_0000_0000;
+        let mut steps = Vec::new();
+        let mut copy_dsts = Vec::new();
+        for i in 0..640 / scale {
+            let len = 256 << rng.below(8);
+            let dst = B + i * (64 << 10) + (rng.below(16) as usize) * 256;
+            let src = C + (rng.below(1 << 16) as usize) * 256;
+            copy_dsts.push((dst, len));
+            steps.push(Does::Copy { dst, src, len, asked: rng.chance(30) });
+        }
+        for _ in 0..2800 / scale {
+            let len = 64 << rng.below(6);
+            let src = if rng.chance(20) {
+                let (dst, dlen) = copy_dsts[rng.below(copy_dsts.len() as u64) as usize];
+                dst + (rng.below(dlen as u64) as usize & !63)
+            } else {
+                A + (rng.below(1 << 20) as usize) * 64
+            };
+            steps.push(Does::Fill { src, len, asked: rng.chance(90), to: true });
+        }
+        for _ in 0..400 / scale {
+            let from = D + (rng.below(1 << 18) as usize) * 4096;
+            steps.push(Does::Read { from, to: from + 4096 * (1 + rng.below(16) as usize), asked: false });
+        }
+        for i in (1..steps.len()).rev() {
+            let j = rng.below(i as u64 + 1) as usize;
+            steps.swap(i, j);
+        }
+        steps
+    }
+
+    #[test]
+    fn fast_plan_matches_on_the_benchmark_frame() {
+        let mut rng = Rng(0x5eed_f00d_cafe_d00d | 1);
+        let does = frame(&mut rng, 1);
+        let slow = plan_dependencies(&does, 2, true, &mut None).expect("the frame plans");
+        assert!(slow.iter().any(|&(_, l)| l > 0), "the frame has levels above 0");
+        same(&does);
+        // Smaller frames, denser in copies' destinations.
+        for seed in 1..40u64 {
+            let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+            same(&frame(&mut rng, 8));
+        }
+    }
+
+    /// One random step in `[base, base + space)`: overlapping, touching, empty and repeated
+    /// ranges, every kind of step (`Run` and asked reads seldom, as they refuse all).
+    fn step(rng: &mut Rng, base: usize, space: u64, last: Option<Does>) -> Does {
+        if let Some(d) = last
+            && rng.chance(8)
+        {
+            return d;
+        }
+        let at = |rng: &mut Rng| base + rng.below(space) as usize;
+        let len = |rng: &mut Rng| match rng.below(10) {
+            0 => 0,
+            1 => 1,
+            2..=6 => rng.below(8) as usize,
+            _ => rng.below(space / 2) as usize,
+        };
+        match rng.below(100) {
+            0..=29 => Does::Copy { dst: at(rng), src: at(rng), len: len(rng), asked: rng.chance(40) },
+            30..=69 => Does::Fill { src: at(rng), len: len(rng), asked: rng.chance(50), to: !rng.chance(10) },
+            70..=79 => {
+                let from = at(rng);
+                Does::Read { from, to: from + len(rng), asked: rng.chance(3) }
+            }
+            80..=87 => Does::Placed { dst: at(rng), src: at(rng), len: len(rng) },
+            88..=98 => {
+                let from = at(rng);
+                Does::Refresh { shadow: rng.below(3) as usize, from, to: from + len(rng) }
+            }
+            _ => Does::Run,
+        }
+    }
+
+    #[test]
+    fn fast_plan_matches_on_random_steps() {
+        let mut rng = Rng(0x0dd_ba11_5eed | 1);
+        let mut levels = 0;
+        for round in 0..6000 {
+            let n = 1 + rng.below(if round % 10 == 0 { 120 } else { 24 }) as usize;
+            let space = [8, 24, 64, 4096][round % 4];
+            // Near the top of the address space too (the spans double the ends).
+            let base = if round % 7 == 0 { usize::MAX / 2 - 8192 } else { 0 };
+            let mut does: Vec<Does> = Vec::with_capacity(n);
+            for _ in 0..n {
+                let d = step(&mut rng, base, space, does.last().copied());
+                does.push(d);
+            }
+            levels += same(&does);
+            // Without what refuses all, so that more of them plan.
+            does.retain(|d| !matches!(d, Does::Run | Does::Read { asked: true, .. } | Does::Placed { .. } | Does::Fill { to: false, .. }));
+            levels += same(&does);
+        }
+        assert!(levels > 1000, "only {levels} plans had levels above 0");
+    }
+
+    #[test]
+    fn fast_plan_matches_at_the_edges() {
+        let copy = |dst, src, len, asked| Does::Copy { dst, src, len, asked };
+        let fill = |src, len, asked| Does::Fill { src, len, asked, to: true };
+        let cases: Vec<Vec<Does>> = vec![
+            vec![],
+            vec![Does::Run],
+            vec![fill(0, 0, true)],
+            vec![fill(0, 0, true), copy(0, 10, 5, true)],
+            // Empty ranges inside, at the ends of, and between others.
+            vec![copy(10, 100, 10, true), fill(15, 0, true), fill(10, 0, true), fill(20, 0, true), copy(15, 300, 0, true)],
+            vec![copy(15, 12, 0, true), copy(10, 100, 10, true), copy(200, 15, 0, true), copy(12, 400, 8, true)],
+            vec![copy(5, 6, 0, true), copy(5, 6, 0, true), fill(5, 0, true), copy(0, 50, 10, true)],
+            // Ends that touch, the same range many times, chains.
+            vec![copy(100, 0, 10, true), copy(110, 100, 10, true), copy(120, 110, 10, true), fill(119, 2, true), fill(130, 4, true)],
+            (0..50).map(|i| copy(1000, 2000 + i * 16, 16, true)).collect(),
+            (0..50).map(|i| if i % 2 == 0 { copy(1000 + i, 1500 + i, 8, true) } else { fill(1004 + i, 4, true) }).collect(),
+            // Pulled in through what is taken, and refused behind it.
+            vec![copy(100, 200, 10, true), fill(105, 4, false), copy(300, 105, 2, false), Does::Read { from: 300, to: 301, asked: false }],
+            vec![copy(100, 200, 10, true), Does::Fill { src: 104, len: 2, asked: false, to: false }],
+            vec![copy(100, 105, 10, true)],
+            vec![copy(100, 200, 10, true), Does::Placed { dst: 300, src: 100, len: 4 }, fill(300, 4, true)],
+            vec![Does::Placed { dst: 300, src: 100, len: 4 }, copy(100, 200, 10, true), fill(300, 4, true)],
+            vec![copy(usize::MAX - 64, usize::MAX - 128, 32, true), fill(usize::MAX - 40, 8, true), fill(usize::MAX - 1, 1, true)],
+            vec![fill(0, 16, true); MOST + 1],
+        ];
+        for does in &cases {
+            same(does);
+        }
+    }
+
+    #[test]
+    fn join_one_is_join_ranges() {
+        let mut rng = Rng(77);
+        for _ in 0..2000 {
+            let (mut one, mut all) = (Vec::new(), Vec::new());
+            for _ in 0..rng.below(30) {
+                let from = rng.below(200) as usize;
+                let r = (from, from + rng.below(12) as usize);
+                join_one(&mut one, r);
+                join_ranges(&mut all, [r]);
+                assert_eq!(one, all);
+            }
+        }
     }
 }

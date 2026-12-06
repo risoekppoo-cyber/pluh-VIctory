@@ -66,6 +66,62 @@ mod lean;
 #[allow(unused_imports)]
 pub(crate) use lean::line as guards_holds;
 
+/// (Tests) A thread's test hook that the write-fault handler reads or
+/// changes (`*_IN_TEST`). The handler runs inside a test's faulting store,
+/// on the same thread, where the optimiser cannot see it: through a plain
+/// `Cell`, release builds took the value read before the store for the
+/// one read after it (a lock take or an open counted as none), and
+/// dropped a `set` overwritten after the store as dead (the handler saw
+/// the value before it). Volatile reads and writes keep each access where
+/// the test puts it, as for memory shared with a signal handler.
+#[cfg(test)]
+pub(crate) struct Hook<T>(std::cell::Cell<T>);
+
+#[cfg(test)]
+impl<T: Copy> Hook<T> {
+    pub(crate) const fn new(value: T) -> Hook<T> {
+        Hook(std::cell::Cell::new(value))
+    }
+
+    fn read(&self) -> T {
+        // SAFETY: the cell's own value; no reference to it is held.
+        unsafe { self.0.as_ptr().read_volatile() }
+    }
+
+    fn write(&self, value: T) {
+        // SAFETY: as in `read`.
+        unsafe { self.0.as_ptr().write_volatile(value) }
+    }
+}
+
+/// (Tests) `get`, `set` and `replace` of a thread-local [`Hook`], as
+/// `LocalKey<Cell<T>>` has them.
+#[cfg(test)]
+pub(crate) trait HookKey<T> {
+    fn get(&'static self) -> T;
+    fn set(&'static self, value: T);
+    fn replace(&'static self, value: T) -> T;
+}
+
+#[cfg(test)]
+impl<T: Copy + 'static> HookKey<T> for std::thread::LocalKey<Hook<T>> {
+    fn get(&'static self) -> T {
+        self.with(Hook::read)
+    }
+
+    fn set(&'static self, value: T) {
+        self.with(|hook| hook.write(value));
+    }
+
+    fn replace(&'static self, value: T) -> T {
+        self.with(|hook| {
+            let was = hook.read();
+            hook.write(value);
+            was
+        })
+    }
+}
+
 /// The unit tracked and copied: 64 KiB, the console's page (the kernel's
 /// 4 KiB pages fold into it). Finer units made the checks of the world's
 /// big buffers cost more than the copies they saved.
@@ -810,7 +866,7 @@ pub(crate) fn port_journal() -> bool {
 #[cfg(test)]
 thread_local! {
     /// [`port_journal`], for what this thread does.
-    pub(crate) static PORT_JOURNAL_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(crate) static PORT_JOURNAL_IN_TEST: crate::watch::Hook<bool> = const { crate::watch::Hook::new(false) };
 }
 
 thread_local! {
@@ -1036,7 +1092,7 @@ fn guard_recheck() -> bool {
 
 #[cfg(test)]
 thread_local! {
-    static SUBMIT_GUARD_RECHECK_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static SUBMIT_GUARD_RECHECK_IN_TEST: crate::watch::Hook<Option<bool>> = const { crate::watch::Hook::new(None) };
 }
 
 static GUARD_SPLIT: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
@@ -1996,7 +2052,7 @@ pub(crate) fn told(spans: &[(usize, usize)]) {
 
 #[cfg(test)]
 thread_local! {
-    static NOTE_WRITES_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static NOTE_WRITES_IN_TEST: crate::watch::Hook<Option<bool>> = const { crate::watch::Hook::new(None) };
 }
 
 /// Whether our writes into title memory are told to the journal whether or not an asking stands
@@ -2643,7 +2699,7 @@ pub(crate) fn port_guard_plan() -> bool {
 #[cfg(test)]
 thread_local! {
     /// [`port_guard`], for what this thread does (`None`: default/env).
-    pub(crate) static PORT_GUARD_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static PORT_GUARD_IN_TEST: crate::watch::Hook<Option<bool>> = const { crate::watch::Hook::new(None) };
 }
 
 /// The blocks a thread holding [`GUARDS`] shared is changing the state of
@@ -3069,11 +3125,11 @@ thread_local! {
     /// [`OPEN_TOLD`]), for tests that put another thread's fault between.
     static OPEN_PAUSE: std::cell::RefCell<Option<Box<dyn FnMut(u8)>>> = const { std::cell::RefCell::new(None) };
     /// [`open_one_view`] off for this thread (every view opened).
-    static OPEN_ALL_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static OPEN_ALL_IN_TEST: crate::watch::Hook<bool> = const { crate::watch::Hook::new(false) };
     /// This thread's write faults opened without the lock and with it.
-    static FAULT_OPENS_IN_TEST: std::cell::Cell<[u32; 2]> = const { std::cell::Cell::new([0; 2]) };
+    static FAULT_OPENS_IN_TEST: crate::watch::Hook<[u32; 2]> = const { crate::watch::Hook::new([0; 2]) };
     /// [`unlocked`], for this thread's faults.
-    static UNLOCKED_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static UNLOCKED_IN_TEST: crate::watch::Hook<bool> = const { crate::watch::Hook::new(false) };
 }
 
 /// [`open`]'s stages: it begins to tell the other views of a page; all of
@@ -3753,9 +3809,9 @@ fn rest() -> std::time::Duration {
 #[cfg(test)]
 thread_local! {
     /// [`rest`], for what this thread asks.
-    static REST_IN_TEST: std::cell::Cell<std::time::Duration> = const { std::cell::Cell::new(std::time::Duration::ZERO) };
+    static REST_IN_TEST: crate::watch::Hook<std::time::Duration> = const { crate::watch::Hook::new(std::time::Duration::ZERO) };
     /// [`hot`], for this thread's faults.
-    static HOT_IN_TEST: std::cell::Cell<std::time::Duration> = const { std::cell::Cell::new(std::time::Duration::ZERO) };
+    static HOT_IN_TEST: crate::watch::Hook<std::time::Duration> = const { crate::watch::Hook::new(std::time::Duration::ZERO) };
 }
 
 #[cfg(not(test))]
@@ -8618,6 +8674,7 @@ mod mapping_tests {
 
 #[cfg(test)]
 mod many_askers_tests {
+    use crate::watch::HookKey as _;
     use super::{PAGE, writes};
     use windows_sys::Win32::System::Memory::*;
 

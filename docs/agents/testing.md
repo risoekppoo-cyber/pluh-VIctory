@@ -2,6 +2,8 @@
 
 ## Checks before every pull request (no CI server: run them, fix what you broke, paste the results)
 ```
+cargo xtask verify
+cargo xtask switches --check
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
@@ -11,6 +13,20 @@ cargo run -p xtask -- policy
 ```
 Add tests for logic you change. If a check already fails on `dev`, say so in the pull request;
 don't fix unrelated code in the same branch.
+
+## Fast iteration, automated harnesses & dead-end hygiene
+Before running any live game session:
+1. **Check the switch catalog & dead-end ledger:** Look up existing switches and real defaults in `docs/switches-catalog.md` (regenerate after adding a switch via `cargo xtask switches --write`) and check `docs/rejected-experiments.md` so known dead ends are never re-tested.
+2. **Use fast offline benchmarks & replay first:**
+   - Fast compile profile: `cargo build --locked --profile dev-iter -p victory --features diagnostics` (opt-level 2, incremental, 64 codegen units).
+   - Offline CPU hot-path microbenchmark (<1s): `VICTORY_BENCH_ITERS=40 cargo test --profile dev-iter --locked -p victory-gpu --test cpu_microbench -- --nocapture`.
+   - Offline D3D12 frame replay A/B + pixel/luma diff: `python tools/run_replay_ab.py` (see `docs/replay.md`).
+3. **Run live tests through `scripts/Test-Victory.ps1` (never ad-hoc PowerShell `-File` comma strings):**
+   - Enforces a machine-wide OS mutex, disk/RAM/CPU/process pre-flight guards, capture scratchpad pruning, rejected-experiment blocking, `--set-file` / `--drop`, pre-launch `--print-effective-switches`, and live `# EFFECTIVE_SWITCHES_JSON=` log verification.
+   - Use `-Mode timing` (zero PNG I/O, `VICTORY_FRAME_LOG_PICTURE=1` only) for FPS/stutter/flicker checks and `-Mode visual` for captures.
+   - Use `-NonIntrusive` (`VICTORY_HIDDEN_WINDOW=1` + `VICTORY_BLOCK_PHYSICAL_INPUT=1`) and `-VirtualMenuKeys` (`VICTORY_MENU_VIRTUAL_KEYS=1`) when testing without disturbing desktop play.
+   - For timing-sensitive rendering bugs (flicker/haze), use `VICTORY_OPS_ASYNC_CAPTURE=1` + `VICTORY_FRAME_LOG_PICTURE=1` instead of synchronous present-stalling ops dumps.
+4. **Bisect preset regressions automatically:** Run `python tools/bisect_switches.py --game-exe <exe> --predicate flicker|errors|fps` (resumable via `bisect_state.json`) instead of manually testing switches one by one.
 
 ## Game test
 "Fixed", "faster" or "sharper" needs a run in the game on a real card; unit tests alone don't count.

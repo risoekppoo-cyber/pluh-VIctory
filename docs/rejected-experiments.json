@@ -1,0 +1,60 @@
+{
+  "version": 1,
+  "updated": "2026-12-06",
+  "entries": [
+    {
+      "switch": "VICTORY_TABLE_MEMO_SLOTS",
+      "bad_values": ["1", "true", "on"],
+      "date": "2026-12-05",
+      "reason": "Causes whole-frame lighting flicker and texture blips (2.3%->0% big pulses on Series S, 10.2%->0.1% on Series X) with zero FPS gain."
+    },
+    {
+      "switch": "VICTORY_PACE_STEADY",
+      "bad_values": ["1", "true", "on"],
+      "date": "2026-12-05",
+      "reason": "Worsens microstutter under 30 FPS cap (mean 33.9->35.9ms, p99 47.4->56.6ms, >8ms jumps 5.7%->11.2%)."
+    },
+    {
+      "switch": "VICTORY_ASK_SPREAD",
+      "bad_values": ["1", "true", "on"],
+      "date": "2026-12-03",
+      "reason": "Regresses watch time (+1.0-1.4ms) due to Windows GetWriteWatch kernel lock serialization (tested and rejected twice: exp4 & exp30)."
+    },
+    {
+      "switch": "VICTORY_ASK_WIDE",
+      "bad_values": ["1", "true", "on"],
+      "date": "2026-12-03",
+      "reason": "Regresses watch time (2.7->3.5ms in exp17) due to Windows GetWriteWatch kernel serialization."
+    },
+    {
+      "switch": "VICTORY_AHEAD_GAP_KB",
+      "bad_values": ["65536"],
+      "date": "2026-12-03",
+      "reason": "64 MiB ahead gap swept 1,468->3,895 pages and crashed FPS from 38.1 to 31.2-34.3 (exp9). Keep 512."
+    },
+    {
+      "switch": "VICTORY_LIST_VIEWS_SHARED",
+      "bad_values": ["1", "true", "on"],
+      "date": "2026-12-03",
+      "reason": "Regresses +2.7ms (exp31: 780 hits vs 7,942 misses)."
+    },
+    {
+      "switch": "VICTORY_WINDOWS_BAR_MB",
+      "bad_values": ["1472"],
+      "date": "2026-12-02",
+      "reason": "Causes 0x887A0006 DXGI_ERROR_DEVICE_HUNG at 99.5s on 16 GB RTX 5080."
+    },
+    {
+      "switch": "VICTORY_SPLIT_DISPATCH",
+      "bad_values": ["0", "false", "off"],
+      "date": "2026-12-05",
+      "reason": "Disabling causes static bottom 64-row smeared band and blue patches on Series X (pass 2dc364df5d3278b8 exceeds 65,535 X groups)."
+    },
+    {
+      "switch": "VICTORY_SUBMIT_SPLIT",
+      "bad_values": ["1", "true", "on"],
+      "date": "2026-12-02",
+      "reason": "Adds +2.1ms/frame profiler overhead (Instant::now in 40k-step loop); never enable during FPS A/B runs."
+    }
+  ]
+}

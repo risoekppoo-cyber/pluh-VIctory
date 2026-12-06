@@ -208,6 +208,10 @@ pub mod queue;
 pub mod replay;
 #[cfg(windows)]
 mod residency;
+/// The CPU hot paths `tests/cpu_microbench.rs` times; not an interface.
+#[cfg(windows)]
+#[doc(hidden)]
+pub mod microbench;
 pub mod resource;
 pub mod save_share;
 pub mod root;

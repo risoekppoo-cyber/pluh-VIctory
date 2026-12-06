@@ -20,6 +20,8 @@
 use std::panic::Location;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::atomic::{AtomicPtr, AtomicU64};
+#[cfg(test)]
+use crate::watch::HookKey as _;
 
 /// Whether the switch is on (for this thread, in tests).
 pub(super) fn on() -> bool {
@@ -33,7 +35,7 @@ pub(super) fn on() -> bool {
 #[cfg(test)]
 thread_local! {
     /// [`on`], for this thread (`None`: the switch).
-    pub(super) static ON_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(super) static ON_IN_TEST: crate::watch::Hook<Option<bool>> = const { crate::watch::Hook::new(None) };
 }
 
 /// Roles of a thread: in a submission, a thread that submits between its
@@ -309,6 +311,7 @@ pub(crate) fn line(frames: f64) -> Option<String> {
 mod tests {
     use super::super::guards;
     use super::{Counts, F, NOT_KNOWN, ON_IN_TEST, ROLES, counts, submitting};
+    use crate::watch::HookKey as _;
     use std::sync::Mutex;
     use std::time::Duration;
 

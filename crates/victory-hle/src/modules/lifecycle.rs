@@ -242,6 +242,33 @@ fn mouse_motion(reference: &mut Option<(i32, i32)>, point: (i32, i32), warped: O
     delta
 }
 
+/// `VICTORY_HIDDEN_WINDOW`: non-intrusive automated-test window mode (off by default).
+/// `1`/`offscreen`: positions top-level title windows off-screen at `(-32000, -32000)`
+/// with `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW` and `[AUTOMATED TEST - DO NOT INTERACT]`
+/// title so automated tests never steal desktop focus or collide with user input.
+/// `banner`: adds `WS_EX_NOACTIVATE` and the banner title without moving off-screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HiddenWindow {
+    Off,
+    Offscreen,
+    Banner,
+}
+
+fn hidden_window_mode() -> HiddenWindow {
+    match std::env::var("VICTORY_HIDDEN_WINDOW")
+        .ok()
+        .map(|v| v.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("1" | "true" | "on" | "yes" | "offscreen") => HiddenWindow::Offscreen,
+        Some("banner") => HiddenWindow::Banner,
+        _ => HiddenWindow::Off,
+    }
+}
+
+const WS_EX_NOACTIVATE_RAW: u32 = 0x0800_0000;
+const WS_EX_TOOLWINDOW_RAW: u32 = 0x0000_0080;
+
 pub extern "system" fn CreateWindowExW(
     ex_style: u32,
     class: PCWSTR,
@@ -256,8 +283,32 @@ pub extern "system" fn CreateWindowExW(
     instance: HINSTANCE,
     param: *const c_void,
 ) -> HWND {
-    let (x, y, width, height) = fit(parent, x, y, width, height);
-    // SAFETY: the title's own arguments, forwarded (the size fitted).
+    let (mut x, mut y, width, height) = fit(parent, x, y, width, height);
+    let mut ex_style = ex_style;
+    let banner_w: Vec<u16>;
+    let mut name = name;
+    if parent.is_null() {
+        match hidden_window_mode() {
+            HiddenWindow::Off => {}
+            HiddenWindow::Offscreen => {
+                x = -32000;
+                y = -32000;
+                ex_style |= WS_EX_NOACTIVATE_RAW | WS_EX_TOOLWINDOW_RAW;
+                banner_w = "[AUTOMATED TEST - DO NOT INTERACT] VIctory\0"
+                    .encode_utf16()
+                    .collect();
+                name = banner_w.as_ptr();
+            }
+            HiddenWindow::Banner => {
+                ex_style |= WS_EX_NOACTIVATE_RAW;
+                banner_w = "[AUTOMATED TEST - DO NOT INTERACT] VIctory\0"
+                    .encode_utf16()
+                    .collect();
+                name = banner_w.as_ptr();
+            }
+        }
+    }
+    // SAFETY: the title's own arguments, forwarded (with optional fitted/automated placement).
     let hwnd = unsafe {
         wm::CreateWindowExW(
             ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
@@ -282,8 +333,25 @@ pub extern "system" fn CreateWindowExA(
     instance: HINSTANCE,
     param: *const c_void,
 ) -> HWND {
-    let (x, y, width, height) = fit(parent, x, y, width, height);
-    // SAFETY: the title's own arguments, forwarded (the size fitted).
+    let (mut x, mut y, width, height) = fit(parent, x, y, width, height);
+    let mut ex_style = ex_style;
+    let mut name = name;
+    if parent.is_null() {
+        match hidden_window_mode() {
+            HiddenWindow::Off => {}
+            HiddenWindow::Offscreen => {
+                x = -32000;
+                y = -32000;
+                ex_style |= WS_EX_NOACTIVATE_RAW | WS_EX_TOOLWINDOW_RAW;
+                name = c"[AUTOMATED TEST - DO NOT INTERACT] VIctory".as_ptr().cast();
+            }
+            HiddenWindow::Banner => {
+                ex_style |= WS_EX_NOACTIVATE_RAW;
+                name = c"[AUTOMATED TEST - DO NOT INTERACT] VIctory".as_ptr().cast();
+            }
+        }
+    }
+    // SAFETY: the title's own arguments, forwarded (with optional fitted/automated placement).
     let hwnd = unsafe {
         wm::CreateWindowExA(
             ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
@@ -399,6 +467,11 @@ extern "system" fn window_proc(
 ) -> LRESULT {
     if message == wm::WM_SETFOCUS {
         english_input();
+    }
+    // `VICTORY_KBM_WHEEL`: wheel notches for the stand-in pad; the title
+    // still gets the message.
+    if message == wm::WM_MOUSEWHEEL {
+        super::gameinput::add_wheel((wparam >> 16) as u16 as i16);
     }
     match message {
         wm::WM_KILLFOCUS | wm::WM_NCDESTROY => capture_mouse(hwnd, false),

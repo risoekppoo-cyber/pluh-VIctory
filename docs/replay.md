@@ -133,6 +133,49 @@ report counts them). `--no-merge` runs the copies as recorded.
 
 The `--diverge` family runs the recorded copies without the merge.
 
+## A/B without the game: `tools/run_replay_ab.py`
+
+Before a live launch, try a change on a capture. The script runs
+`victory replay` for a baseline and a candidate, times both with
+`--compare --timing detailed` (two timing runs if the baseline has switches of
+its own), saves each run's picture (`--image`) and diffs them: max channel
+difference, share of pixels changed by more than `--threshold` (8), RMSE,
+PSNR, and the frame log's 8x6 grid of Rec. 709 brightness (`popwatch.rs`).
+Results, every run's output and `ab.json` go to `<capture>b-<time>`
+(`--out`).
+
+    python tools/run_replay_ab.py <capture> --candidate "--merge-barriers"
+    python tools/run_replay_ab.py <capture> --shaders <a> --shaders-b <b> --min-psnr 45
+    python tools/run_replay_ab.py --diff a.png b.png --max-changed-pct 0.1
+    python tools/run_replay_ab.py --self-test
+
+`--baseline` / `--candidate` take replay switches as one string;
+`--max-changed-pct`, `--min-psnr`, `--max-grid-delta` make it exit 1 past
+them; `--dry-run` prints the commands; `--victory` (or `VICTORY_EXE`) names
+the build (default: `target\diag`, `dev-iter`, `release`). Standard library
+only (Pillow is used for PNGs it cannot read, numpy if present to diff
+faster). `--self-test` checks the PNG reader, the diff and the report parser
+without a capture.
+
+## CPU hot paths without the game: `tests/cpu_microbench.rs`
+
+CPU micro-optimizations of the host layer can be measured without a launch:
+
+    cargo test --profile dev-iter -p victory-gpu --test cpu_microbench -- --nocapture
+
+It times, on fixed synthetic frame-sized workloads and with no GPU, the code
+the frame runs (through `victory_gpu::microbench`, hidden): a fast front
+pass's claims (`host/fast.rs`), the card-step plan (`host/card_steps.rs`), a
+thin list's stream written and walked (`list/thin.rs`), and descriptor
+records (`descriptor.rs`). Every sample's result is checked; it prints a
+table (median, p95, min microseconds, noise) and a `CPU_MICROBENCH_JSON` line.
+Plain `cargo test` takes 5 samples (well under a second);
+`VICTORY_BENCH_ITERS=100` for numbers worth comparing,
+`VICTORY_BENCH_OUT=<file>` to keep the report and
+`VICTORY_BENCH_BASELINE=<file>` to fail if a workload got slower than
+`VICTORY_BENCH_MAX_REGRESS_PCT` (10). `VICTORY_BENCH_STRICT=1` also fails on
+noise above `VICTORY_BENCH_NOISE_PCT` (2): keep the machine quiet for it.
+
 ## Limits
 
 - Not recorded, but reported when used: reserved (tiled) resources, bundles,

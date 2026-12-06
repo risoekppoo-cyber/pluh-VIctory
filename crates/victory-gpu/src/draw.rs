@@ -1406,11 +1406,47 @@ fn table_memo() -> u8 {
 /// from the title's). Not in the presets: with it, a whole frame now and then
 /// came out darker (about 1 frame in 40 in the dorm and canteen) and textures
 /// blipped, and frames were no faster (docs/findings.md). Its verify mode
-/// found no hit that changed the list's epoch or steps, so what a hit leaves
-/// out is not yet known.
+/// found no hit that changed the list's epoch or steps.
+///
+/// Audit (code reading, 2026-12-06; not yet confirmed in game). What a hit
+/// skips is [`readable`] for the entry, and [`State::entry_begin`] takes it
+/// as done while `list.epoch()` stands (and, for textures, the host copy).
+/// Ruled out as the cause:
+/// - another list's memo: epochs are unique ([`crate::host::HostList::epoch`]
+///   comes from one counter for all lists) and the memo is cleared with the
+///   list's tables;
+/// - a deferred or refused texture upload remembered as done (the listed
+///   path withholds `listed.ready` for it, the memo does not): a second
+///   `readable` in the list would not retry it either, as
+///   `crate::texture::upload_from` is once per list (`first_use`);
+/// - aliased textures: [`memo_copy`] does not remember them.
+///
+/// The one dependency a hit's test leaves out, found so far: the host copy
+/// of a buffer view. A buffer entry is remembered as [`Seen::Nothing`] and
+/// stands on `list.epoch()` alone, but which `crate::shadow::Shadow` a view's
+/// range resolves to changes for all lists at once when another thread
+/// makes a new host copy over it (`crate::host::copies_changed`; no list's
+/// epoch moves). `read_seen` (`VICTORY_READ_ONCE`) stands on
+/// `list.reads_epoch()`, which counts exactly that; the memo does not. In a
+/// fresh table the slot is made (`make_at`, `make_listed`) before the memo is
+/// asked, from the copy as it is then, so a hit can pair a descriptor of the
+/// new copy with no refresh of it in this list (stale constants or light
+/// lists: a darker frame). Against it: verify runs such a hit whole, and the
+/// refresh of a new copy is a new step, which verify counts; it counted
+/// none. Verify also restores the path's timing (the race needs another
+/// thread to make a copy between two draws of one list), so this stays a
+/// candidate. To confirm in game: the memo's buffer hits also requiring
+/// `reads_epoch().1` unchanged, with `VICTORY_TABLE_MEMO_SLOTS=1`; if the
+/// dark frames stay, the cause is outside what `readable` records.
 fn table_memo_slots() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    table_memo() != 0 && *ON.get_or_init(|| std::env::var_os("VICTORY_TABLE_MEMO_SLOTS").is_some_and(|v| v == "1"))
+    table_memo() != 0
+        && *ON.get_or_init(|| table_memo_slots_asked(std::env::var_os("VICTORY_TABLE_MEMO_SLOTS").as_deref()))
+}
+
+/// `VICTORY_TABLE_MEMO_SLOTS`: asked for with `=1` alone (off by default).
+fn table_memo_slots_asked(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| v == "1")
 }
 
 static MEMO: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
@@ -11708,6 +11744,16 @@ mod tests {
         assert_eq!(parse_table_memo(Some("1")), 1);
         assert_eq!(parse_table_memo(Some("verify")), 2);
         assert_eq!(parse_table_memo(Some("other")), 0);
+        // `VICTORY_TABLE_MEMO_SLOTS` (rejected, docs/rejected-experiments.md):
+        // only `=1` asks for it, and it is never in effect without the memo.
+        assert!(!super::table_memo_slots_asked(None), "off by default");
+        for value in ["0", "", "true", " 1", "verify"] {
+            assert!(!super::table_memo_slots_asked(Some(std::ffi::OsStr::new(value))), "{value:?}");
+        }
+        assert!(super::table_memo_slots_asked(Some(std::ffi::OsStr::new("1"))));
+        if std::env::var_os("VICTORY_TABLE_MEMO").is_none() {
+            assert!(!super::table_memo_slots(), "the memo off: no slots memo");
+        }
         // Constant views depend only on the list's epoch (`Seen::Nothing`).
         assert_eq!(memo_copy(&View::Constant(0x1000, 256)), Some(Seen::Nothing));
         assert!(copy_stands(Seen::Nothing, 0));

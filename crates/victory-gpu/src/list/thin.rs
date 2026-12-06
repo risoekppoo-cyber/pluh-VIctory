@@ -100,8 +100,7 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
-        self.words.push(op | (args.len() as u64) << 16);
-        self.words.extend_from_slice(args);
+        push_call(&mut self.words, op, args);
         if self.words.len() >= CHUNK {
             self.hand_over();
         }
@@ -112,19 +111,7 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
-        let at = self.words.len();
-        self.words.push(0);
-        self.words.extend_from_slice(args);
-        for blob in blobs {
-            let from = self.words.len();
-            self.words.resize(from + blob.len().div_ceil(8), 0);
-            // SAFETY: the words just made hold the bytes; plain data.
-            unsafe {
-                std::ptr::copy_nonoverlapping(blob.as_ptr(), self.words.as_mut_ptr().add(from).cast(), blob.len())
-            };
-        }
-        let len = (self.words.len() - at - 1) as u64;
-        self.words[at] = op | len << 16;
+        push_call_with(&mut self.words, op, args, blobs);
         if self.words.len() >= CHUNK {
             self.hand_over();
         }
@@ -151,6 +138,29 @@ impl Front {
         self.closed = true;
         self.hand_over();
     }
+}
+
+/// Appends a call to `words`: its first word `op` with the number of words
+/// after it from bit 16, then `args`.
+#[inline]
+fn push_call(words: &mut Vec<u64>, op: u64, args: &[u64]) {
+    words.push(op | (args.len() as u64) << 16);
+    words.extend_from_slice(args);
+}
+
+/// [`push_call`] of some words and then the bytes of some things.
+fn push_call_with(words: &mut Vec<u64>, op: u64, args: &[u64], blobs: &[&[u8]]) {
+    let at = words.len();
+    words.push(0);
+    words.extend_from_slice(args);
+    for blob in blobs {
+        let from = words.len();
+        words.resize(from + blob.len().div_ceil(8), 0);
+        // SAFETY: the words just made hold the bytes; plain data.
+        unsafe { std::ptr::copy_nonoverlapping(blob.as_ptr(), words.as_mut_ptr().add(from).cast(), blob.len()) };
+    }
+    let len = (words.len() - at - 1) as u64;
+    words[at] = op | len << 16;
 }
 
 /// Puts `words` behind what `recording` has; whether that gave it its one
@@ -1763,5 +1773,58 @@ mod tests {
                 }
             }
         }
+    }
+}
+
+/// The stream's words as `crate::microbench` times them: written as a title
+/// list's calls write them, and walked call by call as [`translate`] walks
+/// them, without running anything. Nothing calls it at run time.
+pub(crate) mod bench {
+    use super::{Plain, Word};
+
+    pub(crate) const RESET: u64 = super::RESET;
+    pub(crate) const CLOSE: u64 = super::CLOSE;
+    pub(crate) const VIEWPORTS: u64 = super::VIEWPORTS;
+    pub(crate) const DRAW_INDEXED: u64 = Plain::DRAW_INDEXED as u64;
+    pub(crate) const GRAPHICS_TABLE: u64 = Plain::GRAPHICS_TABLE as u64;
+    pub(crate) const GRAPHICS_VIEW: u64 = Plain::GRAPHICS_VIEW as u64;
+    pub(crate) const DEPTH_BOUNDS: u64 = Plain::DEPTH_BOUNDS as u64;
+
+    /// A call of plain arguments, as `Front::put` writes it.
+    #[inline]
+    pub(crate) fn put(words: &mut Vec<u64>, op: u64, args: &[u64]) {
+        super::push_call(words, op, args);
+    }
+
+    /// A call with the bytes of things, as `Front::put_with` writes it.
+    pub(crate) fn put_with(words: &mut Vec<u64>, op: u64, args: &[u64], blobs: &[&[u8]]) {
+        super::push_call_with(words, op, args, blobs);
+    }
+
+    /// A float argument as its word, and back.
+    pub(crate) fn float_word(v: f32) -> u64 {
+        v.word()
+    }
+    pub(crate) fn word_float(w: u64) -> f32 {
+        f32::unword(w)
+    }
+
+    /// Walks `stream` call by call as [`super::translate`] does: the calls,
+    /// their argument words, and the ops and arguments folded together (so
+    /// that nothing is optimized away); `None` if a call runs past the end.
+    pub(crate) fn walk(stream: &[u64]) -> Option<(u64, u64, u64)> {
+        let (mut i, mut calls, mut args, mut fold) = (0usize, 0u64, 0u64, 0u64);
+        while i < stream.len() {
+            let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
+            let w = stream.get(i + 1..i + 1 + len)?;
+            i += 1 + len;
+            calls += 1;
+            args += len as u64;
+            fold = fold.rotate_left(5) ^ op;
+            for &x in w {
+                fold = fold.wrapping_mul(0x100_0000_01b3) ^ x;
+            }
+        }
+        Some((calls, args, fold))
     }
 }

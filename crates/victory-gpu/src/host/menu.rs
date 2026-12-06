@@ -715,16 +715,89 @@ impl Unset {
 /// An unset row whose variable [`Unset::words`] does not name and no value of the row is `""` (tested: none).
 const NOT_KNOWN: &str = "Not set";
 
+/// Maps a line from `VICTORY_MENU_KEYS_FILE` / `VICTORY_KEYS_FILE` onto an
+/// F1-menu virtual key when `VICTORY_MENU_VIRTUAL_KEYS=1` (off by default).
+/// Accepts `<key> [optional hold/after ignored]`: `F1`, `Up`, `Down`, `Left`,
+/// `Right`, `Enter`/`Return`, `Esc`/`Escape`.
+fn parse_virtual_menu_key(line: &str) -> Option<u16> {
+    let token = line.split_whitespace().next()?;
+    match token.to_ascii_lowercase().as_str() {
+        "f1" | "menu" => Some(VK_F1),
+        "up" => Some(VK_UP),
+        "down" => Some(VK_DOWN),
+        "left" => Some(VK_LEFT),
+        "right" => Some(VK_RIGHT),
+        "enter" | "return" => Some(VK_RETURN),
+        "esc" | "escape" => Some(VK_ESCAPE),
+        _ => None,
+    }
+}
+
+/// `VICTORY_MENU_VIRTUAL_KEYS=1` (off by default): allows automated test
+/// drivers to drive the F1 settings/mods overlay via `VICTORY_MENU_KEYS_FILE`
+/// (falling back to `VICTORY_KEYS_FILE`) without desktop focus or
+/// `GetAsyncKeyState`.
+fn virtual_menu_keys_file() -> Option<std::path::PathBuf> {
+    let enabled = std::env::var("VICTORY_MENU_VIRTUAL_KEYS").is_ok_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "on" | "yes"
+        )
+    });
+    if !enabled {
+        return None;
+    }
+    std::env::var_os("VICTORY_MENU_KEYS_FILE")
+        .or_else(|| std::env::var_os("VICTORY_KEYS_FILE"))
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+}
+
 /// Keys pressed, gathered on a thread of their own every 10 ms: a frame
 /// lasts 50 ms and more, and a short press would fall between two frames.
 fn keys() -> &'static Mutex<Vec<u16>> {
     static KEYS: OnceLock<Mutex<Vec<u16>>> = OnceLock::new();
     KEYS.get_or_init(|| {
-        let _ = std::thread::Builder::new().name("settings menu keys".into()).spawn(|| {
+        let virtual_file = virtual_menu_keys_file();
+        let _ = std::thread::Builder::new().name("settings menu keys".into()).spawn(move || {
+            use std::io::{Read, Seek, SeekFrom};
             const WATCHED: [u16; 7] = [VK_F1, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_ESCAPE];
             let mut was = [false; WATCHED.len()];
+            let mut at = virtual_file
+                .as_ref()
+                .and_then(|p| std::fs::metadata(p).ok())
+                .map_or(0, |m| m.len());
+            let mut rest = String::new();
             loop {
                 std::thread::sleep(Duration::from_millis(10));
+                if let Some(path) = virtual_file.as_ref()
+                    && let Ok(mut file) = std::fs::File::open(path)
+                {
+                    let len = file.metadata().map_or(0, |m| m.len());
+                    if len < at {
+                        at = 0;
+                        rest.clear();
+                    }
+                    if len > at && file.seek(SeekFrom::Start(at)).is_ok() {
+                        let mut bytes = Vec::new();
+                        if let Ok(n) = file.read_to_end(&mut bytes) {
+                            at += n as u64;
+                            rest.push_str(&String::from_utf8_lossy(&bytes));
+                            if let Some(end) = rest.rfind('\n') {
+                                let lines: String = rest.drain(..=end).collect();
+                                let mut q = keys().lock().unwrap_or_else(|e| e.into_inner());
+                                for line in lines.lines() {
+                                    if let Some(vk) = parse_virtual_menu_key(line) {
+                                        if vk == VK_F1 {
+                                            crate::F1_PRESSES.fetch_add(1, Ordering::Relaxed);
+                                        }
+                                        q.push(vk);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 let mut process = 0;
                 // SAFETY: plain queries; room for the answer.
                 unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut process) };
@@ -2873,5 +2946,19 @@ mod tests {
         let lines = check(&menu);
         assert_eq!(lines[lines.len() - 2], PICK_NONE);
         assert!(lines.iter().any(|l| l == &format!("> {PICK_BACK}")));
+    }
+
+    #[test]
+    fn virtual_menu_keys_parse_menu_actions_only() {
+        assert_eq!(parse_virtual_menu_key("F1"), Some(VK_F1));
+        assert_eq!(parse_virtual_menu_key("  menu 0.2 "), Some(VK_F1));
+        assert_eq!(parse_virtual_menu_key("Down 0.1"), Some(VK_DOWN));
+        assert_eq!(parse_virtual_menu_key("Up"), Some(VK_UP));
+        assert_eq!(parse_virtual_menu_key("Left"), Some(VK_LEFT));
+        assert_eq!(parse_virtual_menu_key("Right"), Some(VK_RIGHT));
+        assert_eq!(parse_virtual_menu_key("Enter"), Some(VK_RETURN));
+        assert_eq!(parse_virtual_menu_key("Esc"), Some(VK_ESCAPE));
+        assert_eq!(parse_virtual_menu_key("W 3"), None);
+        assert_eq!(parse_virtual_menu_key(""), None);
     }
 }

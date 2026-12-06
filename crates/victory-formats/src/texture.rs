@@ -264,6 +264,15 @@ fn water_block_copy() -> bool {
     *ENABLED.get_or_init(|| std::env::var_os("VICTORY_WATER_BLOCK_COPY").is_some_and(|v| v == "1"))
 }
 
+/// `VICTORY_DETILE_FAST=1` detiles/tiles non-tail thin 2D mips one 64 KiB/4 KiB
+/// tile at a time in 4-row micro-tile strips (zero heap allocation, full
+/// 64-byte cache-line utilization, no 64 KiB tile-stride cache aliasing).
+/// Off by default.
+fn detile_fast() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("VICTORY_DETILE_FAST").is_some_and(|v| v == "1"))
+}
+
 type SwizzlePattern = [Vec<u32>; 3];
 static EMPTY_PATTERN: SwizzlePattern = [const { Vec::new() }; 3];
 
@@ -850,6 +859,11 @@ impl Layout {
         // shifts the grid). Detect the run width once from `pattern[0]`,
         // precompute every run's column offset, and copy each row as
         // fixed-size chunks of that width.
+        if detile_fast()
+            && self.walk_tile_major::<DETILE>(src, dst, m, first, row_pitch, depth_pitch, n)
+        {
+            return Ok(());
+        }
         let Some(plan) = RowRuns::new(self, m, n) else {
             self.walk_scanned::<DETILE>(src, dst, m, first, row_pitch, depth_pitch, n, bytes);
             return Ok(());
@@ -990,6 +1004,230 @@ impl Layout {
                 }
             }
         }
+    }
+
+    /// Tile-major, zero-allocation fast path (`VICTORY_DETILE_FAST=1`) for
+    /// non-tail thin tiled mips: visits one 64 KiB (or 4 KiB/256 B) tile at a
+    /// time in 4-row micro-tile strips so every 64-byte cache line in a tile is
+    /// consumed sequentially without 64 KiB cross-tile cache-set aliasing.
+    /// Returns `false` if the mip does not fit the fast path (caller falls back
+    /// to the stock scanline path).
+    #[allow(clippy::too_many_arguments)]
+    fn walk_tile_major<const DETILE: bool>(
+        &self,
+        src: &[u8],
+        dst: &mut [u8],
+        m: &Mip,
+        first: u32,
+        row_pitch: usize,
+        depth_pitch: usize,
+        n: usize,
+    ) -> bool {
+        if self.thick || m.tail.is_some() || self.desc.swizzle == Swizzle::LINEAR {
+            return false;
+        }
+        let pat_x = &self.pattern[0];
+        let pat_y = &self.pattern[1];
+        let bw = self.block[0] as usize;
+        let bh = self.block[1] as usize;
+        let block_bytes = self.alignment as usize;
+        if pat_x.len() != bw || pat_y.len() != bh || bw == 0 || bh == 0 || !m.pitch.is_multiple_of(self.block[0]) {
+            return false;
+        }
+        let mut k = 1usize;
+        while k < pat_x.len() && pat_x[k] == pat_x[k - 1] + n as u32 {
+            k += 1;
+        }
+        let uniform = k.is_power_of_two()
+            && bw.is_multiple_of(k)
+            && (1..pat_x.len()).all(|i| (pat_x[i] == pat_x[i - 1] + n as u32) == !i.is_multiple_of(k));
+        let w = k * n;
+        let runs_per_tile = bw / k;
+        if !uniform || !matches!(w, 4 | 8 | 16 | 32) || runs_per_tile > 256 {
+            return false;
+        }
+        // Build the within-tile column-run offsets on the stack (zero heap alloc).
+        let mut tile_cols = [0usize; 256];
+        for (i, slot) in tile_cols[..runs_per_tile].iter_mut().enumerate() {
+            *slot = pat_x[i * k] as usize;
+        }
+        let tile_cols = &tile_cols[..runs_per_tile];
+        // Verify every full-run offset + W and partial-run offset + n stays
+        // strictly within `block_bytes` so inner loops need zero bounds checks.
+        let max_run_x = tile_cols.iter().copied().max().unwrap_or(0);
+        let max_elem_x = pat_x.iter().copied().max().unwrap_or(0) as usize;
+        let max_y = pat_y.iter().copied().max().unwrap_or(0) as usize;
+        if max_run_x + max_y + w > block_bytes || max_elem_x + max_y + n > block_bytes {
+            return false;
+        }
+        match w {
+            4 => self.walk_tiles_w::<4, DETILE>(
+                src, dst, m, first, row_pitch, depth_pitch, n, k, tile_cols, pat_y,
+            ),
+            8 => self.walk_tiles_w::<8, DETILE>(
+                src, dst, m, first, row_pitch, depth_pitch, n, k, tile_cols, pat_y,
+            ),
+            16 => self.walk_tiles_w::<16, DETILE>(
+                src, dst, m, first, row_pitch, depth_pitch, n, k, tile_cols, pat_y,
+            ),
+            _ => self.walk_tiles_w::<32, DETILE>(
+                src, dst, m, first, row_pitch, depth_pitch, n, k, tile_cols, pat_y,
+            ),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn walk_tiles_w<const W: usize, const DETILE: bool>(
+        &self,
+        src: &[u8],
+        dst: &mut [u8],
+        m: &Mip,
+        first: u32,
+        row_pitch: usize,
+        depth_pitch: usize,
+        n: usize,
+        k: usize,
+        tile_cols: &[usize],
+        pat_y: &[u32],
+    ) -> bool {
+        let bw = self.block[0] as usize;
+        let bh = self.block[1] as usize;
+        let block_bytes = self.alignment as usize;
+        let pitch_blocks = (m.pitch / self.block[0]) as usize;
+        let width = m.width as usize;
+        let height = m.height as usize;
+        let tiles_x = width.div_ceil(bw);
+        let tiles_y = height.div_ceil(bh);
+        let tiled_len = if DETILE { src.len() } else { dst.len() };
+        // Upfront check that every touched tile fits in the tiled buffer.
+        for z in 0..m.depth {
+            let (s, _) = self.split(first + z);
+            let base = (u64::from(s) * self.slice_size + m.offset) as usize;
+            let last_tile = base + ((tiles_y - 1) * pitch_blocks + (tiles_x - 1)) * block_bytes;
+            if last_tile.checked_add(block_bytes).is_none_or(|end| end > tiled_len) {
+                return false;
+            }
+        }
+        let src_ptr = src.as_ptr();
+        let dst_ptr = dst.as_mut_ptr();
+        for z in 0..m.depth {
+            let (s, inner) = self.split(first + z);
+            let base = (u64::from(s) * self.slice_size
+                + m.offset
+                + u64::from(self.pattern[2][inner as usize])) as usize;
+            let z_lin = z as usize * depth_pitch;
+            for ty in 0..tiles_y {
+                let y0 = ty * bh;
+                let tile_h = (height - y0).min(bh);
+                let tile_row_base = base + ty * pitch_blocks * block_bytes;
+                for tx in 0..tiles_x {
+                    let x0 = tx * bw;
+                    let tile_w = (width - x0).min(bw);
+                    let full_runs = tile_w / k;
+                    let rem_bytes = (tile_w % k) * n;
+                    let tile_off = tile_row_base + tx * block_bytes;
+                    let lin_x0 = z_lin + x0 * n;
+                    let cols = &tile_cols[..full_runs];
+                    let rem_col = if rem_bytes != 0 {
+                        self.pattern[0][full_runs * k] as usize
+                    } else {
+                        0
+                    };
+                    let mut ly = 0usize;
+                    while ly + 4 <= tile_h {
+                        let ry0 = pat_y[ly] as usize;
+                        let ry1 = pat_y[ly + 1] as usize;
+                        let ry2 = pat_y[ly + 2] as usize;
+                        let ry3 = pat_y[ly + 3] as usize;
+                        let l0 = lin_x0 + (y0 + ly) * row_pitch;
+                        let l1 = l0 + row_pitch;
+                        let l2 = l1 + row_pitch;
+                        let l3 = l2 + row_pitch;
+                        // SAFETY: upfront checks proved every `tile_off + ry + cx + W`
+                        // lies inside `tiled` and every `l + i * W + W` lies inside
+                        // `linear` (which is non-overlapping with `tiled`).
+                        unsafe {
+                            if DETILE {
+                                let t = src_ptr.add(tile_off);
+                                let mut d0 = dst_ptr.add(l0);
+                                let mut d1 = dst_ptr.add(l1);
+                                let mut d2 = dst_ptr.add(l2);
+                                let mut d3 = dst_ptr.add(l3);
+                                for &cx in cols {
+                                    std::ptr::copy_nonoverlapping(t.add(ry0 + cx), d0, W);
+                                    std::ptr::copy_nonoverlapping(t.add(ry1 + cx), d1, W);
+                                    std::ptr::copy_nonoverlapping(t.add(ry2 + cx), d2, W);
+                                    std::ptr::copy_nonoverlapping(t.add(ry3 + cx), d3, W);
+                                    d0 = d0.add(W);
+                                    d1 = d1.add(W);
+                                    d2 = d2.add(W);
+                                    d3 = d3.add(W);
+                                }
+                                if rem_bytes != 0 {
+                                    std::ptr::copy_nonoverlapping(t.add(ry0 + rem_col), d0, rem_bytes);
+                                    std::ptr::copy_nonoverlapping(t.add(ry1 + rem_col), d1, rem_bytes);
+                                    std::ptr::copy_nonoverlapping(t.add(ry2 + rem_col), d2, rem_bytes);
+                                    std::ptr::copy_nonoverlapping(t.add(ry3 + rem_col), d3, rem_bytes);
+                                }
+                            } else {
+                                let t = dst_ptr.add(tile_off);
+                                let mut s0 = src_ptr.add(l0);
+                                let mut s1 = src_ptr.add(l1);
+                                let mut s2 = src_ptr.add(l2);
+                                let mut s3 = src_ptr.add(l3);
+                                for &cx in cols {
+                                    std::ptr::copy_nonoverlapping(s0, t.add(ry0 + cx), W);
+                                    std::ptr::copy_nonoverlapping(s1, t.add(ry1 + cx), W);
+                                    std::ptr::copy_nonoverlapping(s2, t.add(ry2 + cx), W);
+                                    std::ptr::copy_nonoverlapping(s3, t.add(ry3 + cx), W);
+                                    s0 = s0.add(W);
+                                    s1 = s1.add(W);
+                                    s2 = s2.add(W);
+                                    s3 = s3.add(W);
+                                }
+                                if rem_bytes != 0 {
+                                    std::ptr::copy_nonoverlapping(s0, t.add(ry0 + rem_col), rem_bytes);
+                                    std::ptr::copy_nonoverlapping(s1, t.add(ry1 + rem_col), rem_bytes);
+                                    std::ptr::copy_nonoverlapping(s2, t.add(ry2 + rem_col), rem_bytes);
+                                    std::ptr::copy_nonoverlapping(s3, t.add(ry3 + rem_col), rem_bytes);
+                                }
+                            }
+                        }
+                        ly += 4;
+                    }
+                    while ly < tile_h {
+                        let ry = pat_y[ly] as usize;
+                        let l0 = lin_x0 + (y0 + ly) * row_pitch;
+                        // SAFETY: as above.
+                        unsafe {
+                            if DETILE {
+                                let t = src_ptr.add(tile_off + ry);
+                                let mut d0 = dst_ptr.add(l0);
+                                for &cx in cols {
+                                    std::ptr::copy_nonoverlapping(t.add(cx), d0, W);
+                                    d0 = d0.add(W);
+                                }
+                                if rem_bytes != 0 {
+                                    std::ptr::copy_nonoverlapping(t.add(rem_col), d0, rem_bytes);
+                                }
+                            } else {
+                                let t = dst_ptr.add(tile_off + ry);
+                                let mut s0 = src_ptr.add(l0);
+                                for &cx in cols {
+                                    std::ptr::copy_nonoverlapping(s0, t.add(cx), W);
+                                    s0 = s0.add(W);
+                                }
+                                if rem_bytes != 0 {
+                                    std::ptr::copy_nonoverlapping(s0, t.add(rem_col), rem_bytes);
+                                }
+                            }
+                        }
+                        ly += 1;
+                    }
+                }
+            }
+        }
+        true
     }
 }
 
@@ -2171,5 +2409,157 @@ mod tests {
             Err(Error::TooSmall)
         );
         assert_eq!(l.offset(0, 64, 0, 0), Err(Error::Invalid));
+    }
+
+    #[test]
+    fn detile_fast_matches_stock_across_layouts() {
+        let cases = [
+            // (w, h, depth, mips, bpe, block, swizzle)
+            (2048, 2048, 1, 12, 16, 4, Swizzle::SW_64KB_S),
+            (2048, 2048, 1, 12, 16, 4, Swizzle::SW_64KB_D),
+            (1024, 1024, 1, 11, 8, 4, Swizzle::SW_64KB_S),
+            (1024, 1024, 1, 11, 8, 4, Swizzle::SW_64KB_D),
+            (1000, 700, 1, 6, 16, 4, Swizzle::SW_64KB_S),
+            (1000, 700, 1, 6, 8, 4, Swizzle::SW_64KB_D),
+            (512, 512, 2, 5, 4, 1, Swizzle::SW_64KB_S),
+            (333, 211, 1, 4, 4, 1, Swizzle::SW_4KB_S),
+            (333, 211, 1, 4, 1, 1, Swizzle::SW_4KB_D),
+        ];
+        for (w, h, depth, mips, bpe, block, swizzle) in cases {
+            let l = Layout::new(&Desc {
+                dimension: Dimension::Tex2d,
+                width: w,
+                height: h,
+                depth,
+                mips,
+                element_bytes: bpe,
+                block,
+                samples: 1,
+                swizzle,
+            })
+            .unwrap();
+            let tiled: Vec<u8> = (0..l.size).map(|i| ((i.wrapping_mul(31)) ^ (i >> 7)) as u8).collect();
+            for mip in 0..mips {
+                let m = &l.mips[mip as usize];
+                if m.tail.is_some() {
+                    continue;
+                }
+                let pitch = (m.width * bpe).next_multiple_of(256) as usize;
+                let plane = pitch * m.height as usize;
+                for slice in 0..depth {
+                    let mut stock = vec![0xA5u8; plane];
+                    let mut fast = vec![0xA5u8; plane];
+                    l.detile(&tiled, mip, slice, &mut stock, pitch, plane).unwrap();
+                    let ran = l.walk_tile_major::<true>(&tiled, &mut fast, m, slice, pitch, plane, bpe as usize);
+                    assert!(ran, "fast path must accept {w}x{h} mip {mip} bpe={bpe} {swizzle:?}");
+                    assert_eq!(fast, stock, "detile mismatch {w}x{h} mip {mip} slice {slice} {swizzle:?}");
+
+                    // Reverse direction: tile()
+                    let mut tiled_stock = vec![0x5Au8; l.size as usize];
+                    let mut tiled_fast = vec![0x5Au8; l.size as usize];
+                    l.tile(&mut tiled_stock, mip, slice, &stock, pitch, plane).unwrap();
+                    let ran_tile = l.walk_tile_major::<false>(
+                        &stock,
+                        &mut tiled_fast,
+                        m,
+                        slice,
+                        pitch,
+                        plane,
+                        bpe as usize,
+                    );
+                    assert!(ran_tile);
+                    assert_eq!(tiled_fast, tiled_stock, "tile mismatch {w}x{h} mip {mip} slice {slice} {swizzle:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn traversal_detiling() {
+        // Real-world gameplay log rate: 9.73 MB/frame of streamed BC textures
+        // (two 2048x2048 BC7/BC5 + two 2048x2048 BC1/BC4 + two 1024x1024 BC7 in
+        // SW_64KB_S & SW_64KB_D = ~10.2 MB of mip-0..2 tiled data).
+        let specs = [
+            ("2048 BC7 S", 2048u32, 2048u32, 16u32, Swizzle::SW_64KB_S),
+            ("2048 BC5 D", 2048, 2048, 16, Swizzle::SW_64KB_D),
+            ("2048 BC1 S", 2048, 2048, 8, Swizzle::SW_64KB_S),
+            ("2048 BC4 D", 2048, 2048, 8, Swizzle::SW_64KB_D),
+            ("1024 BC7 S", 1024, 1024, 16, Swizzle::SW_64KB_S),
+            ("1024 BC3 D", 1024, 1024, 16, Swizzle::SW_64KB_D),
+        ];
+        let runs: usize = std::env::var("VICTORY_BENCH_RUNS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(20);
+        let mut total_bytes = 0usize;
+        let mut stock_ms_total = 0.0f64;
+        let mut fast_ms_total = 0.0f64;
+        for (name, w, h, bpe, swizzle) in specs {
+            let l = Layout::new(&Desc {
+                dimension: Dimension::Tex2d,
+                width: w,
+                height: h,
+                depth: 1,
+                mips: 1,
+                element_bytes: bpe,
+                block: 4,
+                samples: 1,
+                swizzle,
+            })
+            .unwrap();
+            let tiled: Vec<u8> = (0..l.size).map(|i| (i * 31) as u8).collect();
+            let m = &l.mips[0];
+            let pitch = (m.width * bpe).next_multiple_of(256) as usize;
+            let plane = pitch * m.height as usize;
+            let mut out = vec![0u8; plane];
+            let mut time_fn = |f: &mut dyn FnMut(&mut [u8])| {
+                f(&mut out);
+                let mut best = f64::INFINITY;
+                for _ in 0..runs {
+                    let t0 = std::time::Instant::now();
+                    f(&mut out);
+                    best = best.min(t0.elapsed().as_secs_f64() * 1e3);
+                }
+                best
+            };
+            let stock_ms = time_fn(&mut |buf| {
+                let plan = RowRuns::new(&l, m, bpe as usize).unwrap();
+                let row_off: Vec<_> = (0..m.height).map(|y| l.row(m, y, 0)).collect();
+                match plan.w {
+                    4 => l.walk_rows::<4, true>(std::hint::black_box(&tiled), buf, m, 0, pitch, plane, &plan, &row_off),
+                    8 => l.walk_rows::<8, true>(std::hint::black_box(&tiled), buf, m, 0, pitch, plane, &plan, &row_off),
+                    16 => l.walk_rows::<16, true>(std::hint::black_box(&tiled), buf, m, 0, pitch, plane, &plan, &row_off),
+                    _ => l.walk_rows::<32, true>(std::hint::black_box(&tiled), buf, m, 0, pitch, plane, &plan, &row_off),
+                }
+            });
+            let fast_ms = time_fn(&mut |buf| {
+                assert!(l.walk_tile_major::<true>(
+                    std::hint::black_box(&tiled),
+                    buf,
+                    m,
+                    0,
+                    pitch,
+                    plane,
+                    bpe as usize,
+                ));
+            });
+            total_bytes += l.size as usize;
+            stock_ms_total += stock_ms;
+            fast_ms_total += fast_ms;
+            println!(
+                "{name:<12} ({:.2} MB): stock {stock_ms:6.3} ms ({:6.0} MB/s) -> fast {fast_ms:6.3} ms ({:6.0} MB/s)  cut {:5.1}%",
+                l.size as f64 / 1e6,
+                l.size as f64 / stock_ms / 1e3,
+                l.size as f64 / fast_ms / 1e3,
+                (1.0 - fast_ms / stock_ms) * 100.0,
+            );
+        }
+        println!(
+            "TOTAL ({:.2} MB/frame): stock {stock_ms_total:.3} ms -> VICTORY_DETILE_FAST=1 {fast_ms_total:.3} ms  cut {:.1}% ({:.2}x)",
+            total_bytes as f64 / 1e6,
+            (1.0 - fast_ms_total / stock_ms_total) * 100.0,
+            stock_ms_total / fast_ms_total,
+        );
     }
 }

@@ -167,18 +167,28 @@ const REST: u64 = 2500;
 /// submission fence gate (`begun <= finished`) in [`Pool::reclaim`].
 const STAGING_REST: u64 = 250;
 
+/// Whether freed texture and staging allocations are reused as soon as their
+/// GPU submission fence completes (`begun <= finished`), dropping the extra
+/// 2,500 ms post-fence wall-clock delay (`VICTORY_POOL_FENCE_REUSE=1`, off by
+/// default). Explicit `VICTORY_POOL_REST_MS` still overrides when set.
+fn fence_reuse() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_FENCE_REUSE").is_some_and(|v| v == "1"))
+}
+
 /// How long a piece given back rests at least, in milliseconds
-/// (`VICTORY_POOL_REST_MS`, [`REST`] unless given). Whatever it is, a piece
-/// is used again only once every submission begun before it came back has
-/// finished: its texture's last reference had gone, so no list recorded
-/// later names it, and what the card was told of it is done.
+/// (`VICTORY_POOL_REST_MS`, `0` when `VICTORY_POOL_FENCE_REUSE=1`, else
+/// [`REST`]). Whatever it is, a piece is used again only once every submission
+/// begun before it came back has finished (`begun <= finished`): its texture's
+/// last reference had gone, so no list recorded later names it, and what the
+/// card was told of it is done.
 fn rest() -> u64 {
     static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MS.get_or_init(|| {
         std::env::var("VICTORY_POOL_REST_MS")
             .ok()
             .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(REST)
+            .unwrap_or_else(|| if fence_reuse() { 0 } else { REST })
     })
 }
 
@@ -461,8 +471,12 @@ impl<B: Clone> Pool<B> {
     }
 
     fn give(&mut self, piece: Piece, now: u64) {
-        let rest_ms = self.rest.unwrap_or_else(rest);
-        self.resting.push_back((now + rest_ms, submitted().0, piece));
+        let rest_ms = self.rest.map_or_else(rest, |r| if fence_reuse() { 0 } else { r });
+        self.give_at(piece, now, rest_ms, submitted().0);
+    }
+
+    fn give_at(&mut self, piece: Piece, now: u64, rest_ms: u64, begun: u64) {
+        self.resting.push_back((now + rest_ms, begun, piece));
     }
 
     /// Returns a piece whose GPU upload fence has already completed directly
@@ -481,8 +495,11 @@ impl<B: Clone> Pool<B> {
     }
 
     fn reclaim(&mut self, now: u64, limit: usize, sweep: bool) {
+        self.reclaim_at(now, submitted().1, limit, sweep);
+    }
+
+    fn reclaim_at(&mut self, now: u64, finished: u64, limit: usize, sweep: bool) {
         let mut any = false;
-        let finished = submitted().1;
         while let Some(&(ready, begun, piece)) = self.resting.front()
             && ready <= now
             && begun <= finished
@@ -1825,5 +1842,141 @@ mod tests {
         assert_eq!(tex_spare_limit(8, Green, Green, true), 0);
         assert_eq!(tex_spare_limit(8, Yellow, Green, false), 1);
         assert_eq!(tex_spare_limit(8, Orange, Green, false), 0);
+    }
+
+    #[test]
+    fn fence_reuse_still_waits_for_gpu_fence_before_recycling() {
+        let mut pool: Pool<u32> = Pool::with_rest(4, 0);
+        let mut made = 0u32;
+        let (p1, _, _) = pool
+            .take(BLOCK / 2, 65536, 0, || {
+                made += 1;
+                Some(made)
+            })
+            .unwrap();
+        let (p2, _, _) = pool
+            .take(BLOCK / 2, 65536, 0, || {
+                made += 1;
+                Some(made)
+            })
+            .unwrap();
+        // Freed while GPU submission #10 is in flight, with 0 ms post-fence delay.
+        pool.give_at(p1, 100, 0, 10);
+        // GPU has only finished submission #9: piece MUST remain resting despite 0 ms delay!
+        pool.reclaim_at(100, 9, 4, false);
+        assert_eq!(pool.resting.len(), 1);
+        assert_eq!(pool.census().resting, BLOCK / 2);
+        // Even 10 seconds later, if the GPU fence hasn't reached #10, piece stays resting.
+        pool.reclaim_at(10_100, 9, 4, false);
+        assert_eq!(pool.resting.len(), 1);
+        // The moment GPU finishes submission #10, piece recycles immediately (0 ms delay).
+        pool.reclaim_at(100, 10, 4, false);
+        assert!(pool.resting.is_empty());
+        assert_eq!(pool.census().resting, 0);
+        assert_eq!(pool.census().free, BLOCK / 2);
+        let _ = p2;
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn traversal_pool_reuse() {
+        // Measures how much VRAM stays tied up by the 2.5-second post-fence
+        // `REST` delay vs reusing immediately once the GPU fence completes
+        // (`VICTORY_POOL_FENCE_REUSE=1`, rest_ms = 0).
+        //
+        // Workload calibrated from `victory-pluh-play-20261203-002409`:
+        // 717 MB / 5 s (143 MB/s steady) to 1,459 MB / 5 s (292 MB/s peak) of
+        // texture streaming churn at 30 fps (33.3 ms/frame), 2-frame (67 ms)
+        // GPU queue completion latency, 256 MiB steady resident working set.
+        let sizes: [u64; 8] = [
+            64 << 10,
+            128 << 10,
+            256 << 10,
+            512 << 10,
+            1 << 20,
+            2 << 20,
+            4 << 20,
+            256 << 10,
+        ];
+        for (label, mb_per_sec) in [("steady walk (143 MB/s)", 143u64), ("peak walk (292 MB/s)", 292u64)] {
+            let bytes_per_frame = (mb_per_sec << 20) / 30;
+            let simulate = |rest_ms: u64| -> (u64, u64, usize, usize, u64) {
+                let mut pool: Pool<u32> = Pool::with_rest(SPARE_KEPT, rest_ms);
+                let mut live: VecDeque<(u64, Piece)> = VecDeque::new();
+                let mut next_block = 0u32;
+                let mut block_allocs = 0usize;
+                let mut peak_blocks = 0usize;
+                let mut peak_resting = 0u64;
+                let mut peak_post_fence = 0u64;
+                let mut sum_post_fence = 0u64;
+                let mut samples = 0u64;
+                let mut idx = 0usize;
+                // 300 frames = 10 seconds at 30 fps (33 ms/frame), 2-frame GPU lag.
+                for frame in 1u64..=300 {
+                    let now_ms = frame * 33;
+                    let begun = frame;
+                    let finished = frame.saturating_sub(2);
+                    // Reclaim pieces whose fence + rest have elapsed.
+                    pool.reclaim_at(now_ms, finished, SPARE_KEPT, false);
+                    // Stream in `bytes_per_frame` of new textures and evict oldest once working set > 256 MiB.
+                    let mut streamed = 0u64;
+                    while streamed < bytes_per_frame {
+                        let sz = sizes[idx % sizes.len()];
+                        idx += 1;
+                        let (piece, _, _) = pool
+                            .take_ripe(sz, 65536, now_ms, Ripe::ALL, || {
+                                next_block += 1;
+                                block_allocs += 1;
+                                Some(next_block)
+                            })
+                            .unwrap();
+                        live.push_back((sz, piece));
+                        streamed += sz;
+                    }
+                    let mut live_bytes: u64 = live.iter().map(|(s, _)| *s).sum();
+                    while live_bytes > (256 << 20)
+                        && let Some((sz, old)) = live.pop_front()
+                    {
+                        live_bytes -= sz;
+                        pool.give_at(old, now_ms, rest_ms, begun);
+                    }
+                    // Measure after steady-state warm-up (frames 90..=300, i.e. 3s..10s).
+                    if frame >= 90 {
+                        let total_resting: u64 = pool.resting.iter().map(|(_, _, p)| p.len).sum();
+                        let post_fence: u64 = pool
+                            .resting
+                            .iter()
+                            .filter(|&&(_, b, _)| b <= finished)
+                            .map(|(_, _, p)| p.len)
+                            .sum();
+                        peak_blocks = peak_blocks.max(pool.blocks());
+                        peak_resting = peak_resting.max(total_resting);
+                        peak_post_fence = peak_post_fence.max(post_fence);
+                        sum_post_fence += post_fence;
+                        samples += 1;
+                    }
+                }
+                (peak_resting, sum_post_fence / samples, peak_blocks, block_allocs, peak_post_fence)
+            };
+            let (rest_peak, post_avg_stock, blocks_stock, allocs_stock, post_peak_stock) = simulate(REST);
+            let (fence_peak, post_avg_fence, blocks_fence, allocs_fence, post_peak_fence) = simulate(0);
+            println!(
+                "{label}: REST=2500ms -> peak resting {:.1} MiB (post-fence avg {:.1} MiB, peak {:.1} MiB), peak blocks {} ({} MiB), heap allocs {}; \
+VICTORY_POOL_FENCE_REUSE=1 (0ms) -> peak resting {:.1} MiB (post-fence avg {:.1} MiB, peak {:.1} MiB), peak blocks {} ({} MiB), heap allocs {}  (VRAM cut {:.1}%)",
+                rest_peak as f64 / (1u64 << 20) as f64,
+                post_avg_stock as f64 / (1u64 << 20) as f64,
+                post_peak_stock as f64 / (1u64 << 20) as f64,
+                blocks_stock,
+                blocks_stock * 64,
+                allocs_stock,
+                fence_peak as f64 / (1u64 << 20) as f64,
+                post_avg_fence as f64 / (1u64 << 20) as f64,
+                post_peak_fence as f64 / (1u64 << 20) as f64,
+                blocks_fence,
+                blocks_fence * 64,
+                allocs_fence,
+                (1.0 - blocks_fence as f64 / blocks_stock as f64) * 100.0,
+            );
+        }
     }
 }

@@ -6513,40 +6513,33 @@ impl HostHeap {
     /// Compare the digests already recorded by texture uploads, without
     /// reading title memory or treating unobserved relocations as mismatches.
     fn keep_before_upload(&self, index: u32, kin: Kin, old: &View, new: &View) -> bool {
-        if kin == Kin::Same {
-            return true;
-        }
-        if !kin.kept(keep_shown()) {
-            return false;
-        }
         static CHECK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if kin != Kin::Moved
-            || !*CHECK.get_or_init(|| {
-                std::env::var_os("VICTORY_KEEP_MOVED_MATCH").is_some_and(|v| v == "1")
-            })
-        {
-            return true;
-        }
-        let differs = placed_upload(old)
-            .filter(|copy| self.holds(index, Some(&copy.texture)))
-            .zip(placed_upload(new))
-            .is_some_and(|(old, new)| {
-                let old = *old.holds.lock().unwrap_or_else(|e| e.into_inner());
-                let new = *new.holds.lock().unwrap_or_else(|e| e.into_inner());
-                different_uploads(old, new)
-            });
-        if differs {
-            static REJECTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            let n = REJECTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-            if n == 1 || n.is_multiple_of(500) {
-                tracing::info!(
-                    slot = index,
-                    count = n,
-                    "a pending texture did not keep the previous material (VICTORY_KEEP_MOVED_MATCH)"
-                );
+        let moved_match = || {
+            *CHECK.get_or_init(|| keep_moved_match_asked(std::env::var_os("VICTORY_KEEP_MOVED_MATCH").as_deref()))
+        };
+        let differs = || {
+            let differs = placed_upload(old)
+                .filter(|copy| self.holds(index, Some(&copy.texture)))
+                .zip(placed_upload(new))
+                .is_some_and(|(old, new)| {
+                    let old = *old.holds.lock().unwrap_or_else(|e| e.into_inner());
+                    let new = *new.holds.lock().unwrap_or_else(|e| e.into_inner());
+                    different_uploads(old, new)
+                });
+            if differs {
+                static REJECTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let n = REJECTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                if n == 1 || n.is_multiple_of(500) {
+                    tracing::info!(
+                        slot = index,
+                        count = n,
+                        "a pending texture did not keep the previous material (VICTORY_KEEP_MOVED_MATCH)"
+                    );
+                }
             }
-        }
-        !differs
+            differs
+        };
+        keeps_shown(kin, keep_shown(), moved_match, differs)
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view of `len` bytes
@@ -9432,6 +9425,40 @@ fn keep_shown() -> u8 {
     *KEEP.get_or_init(|| std::env::var("VICTORY_KEEP_SHOWN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1))
 }
 
+/// `VICTORY_KEEP_MOVED_MATCH`: asked for with `=1` alone; off by default
+/// and with any other value.
+fn keep_moved_match_asked(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| v == "1")
+}
+
+/// Whether a slot written with a view of kin `kin` to the one it shows goes
+/// on showing that until the new one's upload has run
+/// ([`HostHeap::keep_before_upload`]): by `keep` ([`keep_shown`]), and for
+/// a texture moved elsewhere, with `moved_match`
+/// (`VICTORY_KEEP_MOVED_MATCH`), not when the uploads of the two `differs`
+/// says differ. `moved_match` is asked only for a moved texture, and
+/// `differs` only with it on: the switch off, nothing changes.
+///
+/// (Audit, 6a0362f.) The check only ever keeps less: it never puts another
+/// view in the slot, so with it on a slot shows the neutral texture (or
+/// zeros) where it kept a material before. It is open by design wherever
+/// it does not know: no upload recorded for either texture yet, uploads
+/// from other levels or of other sizes, and a slot that no longer shows the
+/// old view's texture (it still shows an older one kept through an earlier
+/// move, which the check does not compare) all keep as before.
+fn keeps_shown(kin: Kin, keep: u8, moved_match: impl FnOnce() -> bool, differs: impl FnOnce() -> bool) -> bool {
+    if kin == Kin::Same {
+        return true;
+    }
+    if !kin.kept(keep) {
+        return false;
+    }
+    if kin != Kin::Moved || !moved_match() {
+        return true;
+    }
+    !differs()
+}
+
 fn placed_upload(view: &View) -> Option<std::sync::Arc<crate::resource::HostTexture>> {
     let &View::Placed(false, mut resource, ref desc) = view else {
         return None;
@@ -10006,6 +10033,66 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `VICTORY_KEEP_MOVED_MATCH` (6a0362f, not yet seen in game): asked for
+    /// by `=1` alone.
+    #[test]
+    fn keep_moved_match_is_off_unless_asked_for_with_1() {
+        use std::ffi::OsStr;
+        assert!(!keep_moved_match_asked(None), "off by default");
+        for value in ["0", "", "true", "on", " 1", "1 ", "01"] {
+            assert!(!keep_moved_match_asked(Some(OsStr::new(value))), "{value:?}");
+        }
+        assert!(keep_moved_match_asked(Some(OsStr::new("1"))));
+    }
+
+    /// The switch off: what a slot keeps is today's, and the uploads are not
+    /// even compared. On: a moved texture whose upload differs is not kept;
+    /// one whose upload is the same, or not known to differ, is; the other
+    /// kinds are as with it off.
+    #[test]
+    fn keep_moved_match_keeps_less_only_for_moved_textures_that_differ() {
+        let not_asked = || -> bool { panic!("asked with nothing to ask") };
+        let (off, on) = (|| false, || true);
+        let kinds = [Kin::Same, Kin::Moved, Kin::Sized, Kin::Other, Kin::None];
+        for keep in 0..=2u8 {
+            for kin in kinds {
+                // Off: `Kin::kept` alone, with the uploads not compared.
+                let today = kin == Kin::Same || kin.kept(keep);
+                let moved = kin == Kin::Moved && keep >= 1;
+                let off_says = if moved {
+                    keeps_shown(kin, keep, off, not_asked)
+                } else {
+                    keeps_shown(kin, keep, not_asked, not_asked)
+                };
+                assert_eq!(off_says, today, "{kin:?} keep {keep}: off");
+                // On: only a moved texture is compared.
+                if moved {
+                    assert!(!keeps_shown(kin, keep, on, || true), "{kin:?} keep {keep}: differs");
+                    assert!(keeps_shown(kin, keep, on, || false), "{kin:?} keep {keep}: the same");
+                } else {
+                    assert_eq!(keeps_shown(kin, keep, not_asked, not_asked), today, "{kin:?} keep {keep}: on");
+                }
+            }
+        }
+    }
+
+    /// When two recorded uploads differ for the check: the same first level
+    /// and length, and another digest. Anything not known is not a
+    /// difference (the slot keeps what it shows, as with the switch off).
+    #[test]
+    fn keep_moved_match_compares_only_like_uploads() {
+        let (a, b) = (crate::texture::digest(b"one material"), crate::texture::digest(b"another one"));
+        assert_ne!(a, b);
+        assert!(different_uploads(Some((0, 4096, a)), Some((0, 4096, b))));
+        assert!(!different_uploads(Some((0, 4096, a)), Some((0, 4096, a))), "the same bytes");
+        assert!(!different_uploads(None, Some((0, 4096, b))), "the old one not uploaded");
+        assert!(!different_uploads(Some((0, 4096, a)), None), "the new one not uploaded yet");
+        assert!(!different_uploads(None, None));
+        assert!(!different_uploads(Some((1, 4096, a)), Some((0, 4096, b))), "other levels");
+        assert!(!different_uploads(Some((0, 4096, a)), Some((0, 2048, b))), "other lengths");
+        assert!(!different_uploads(Some((0, 0, a)), Some((0, 0, b))), "nothing uploaded");
+    }
 
     fn coverage(bytes: usize) -> crate::texture::Coverage {
         let mut mapped = crate::texture::Coverage::default();

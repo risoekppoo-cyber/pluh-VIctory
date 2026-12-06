@@ -25,6 +25,11 @@ use super::*;
 const CHUNK: usize = 4096;
 /// Blocks a thread packs at a time.
 const PIECE: usize = 256;
+/// Smaller chunk for `VICTORY_BCPACK_FAST=1` so 64 KiB (4096-block) requests
+/// pipeline across helper threads instead of finishing resolve before packing
+/// starts.
+const CHUNK_QUICK: usize = 512;
+const PIECE_QUICK: usize = 128;
 
 /// Helper threads that pack resolved blocks, shared by every decode that
 /// is given the pool: a fixed number, each running `setup` first (the
@@ -239,12 +244,49 @@ fn blocks<
     stride: usize,
     dst: &mut [u8],
     block: usize,
-    mut resolve: impl FnMut(usize, &[u8]) -> Result<V, Error>,
+    resolve: impl FnMut(usize, &[u8]) -> Result<V, Error>,
     pack: P,
     pool: Option<&Pool>,
 ) -> Result<(), Error> {
+    blocks_chunked::<V, P, CHUNK, PIECE>(records, stride, dst, block, resolve, pack, pool)
+}
+
+fn blocks_chunked<
+    V: Copy + Default + Send + Sync + 'static,
+    P: Fn(&V, &mut [u8]) + Copy + Send + Sync + 'static,
+    const C: usize,
+    const PSIZE: usize,
+>(
+    records: &[u8],
+    stride: usize,
+    dst: &mut [u8],
+    block: usize,
+    resolve: impl FnMut(usize, &[u8]) -> Result<V, Error>,
+    pack: P,
+    pool: Option<&Pool>,
+) -> Result<(), Error> {
+    let mut buffers = [Vec::new(), Vec::new()];
+    blocks_chunked_with::<V, P, C, PSIZE>(records, stride, dst, block, resolve, pack, pool, &mut buffers)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn blocks_chunked_with<
+    V: Copy + Default + Send + Sync + 'static,
+    P: Fn(&V, &mut [u8]) + Copy + Send + Sync + 'static,
+    const C: usize,
+    const PSIZE: usize,
+>(
+    records: &[u8],
+    stride: usize,
+    dst: &mut [u8],
+    block: usize,
+    mut resolve: impl FnMut(usize, &[u8]) -> Result<V, Error>,
+    pack: P,
+    pool: Option<&Pool>,
+    buffers: &mut [Vec<V>; 2],
+) -> Result<(), Error> {
     let count = dst.len() / block;
-    let Some(pool) = pool.filter(|p| p.threads() > 0 && count > CHUNK / 2) else {
+    let Some(pool) = pool.filter(|p| p.threads() > 0 && count > C / 2) else {
         for (i, (s, out)) in records
             .chunks_exact(stride)
             .zip(dst.chunks_exact_mut(block))
@@ -254,7 +296,11 @@ fn blocks<
         }
         return Ok(());
     };
-    let mut buffers = [vec![V::default(); CHUNK], vec![V::default(); CHUNK]];
+    for b in buffers.iter_mut() {
+        if b.len() < C {
+            b.resize(C, V::default());
+        }
+    }
     // From here on `dst` is written through this only.
     let dst = At(dst.as_mut_ptr());
     let mut pending: Option<Pending> = None;
@@ -264,7 +310,7 @@ fn blocks<
         if first >= count {
             break;
         }
-        let n = CHUNK.min(count - first);
+        let n = C.min(count - first);
         // The other buffer may be packing; this one is free (its job
         // finished before the other's was handed out).
         let values = &mut buffers[which][..n];
@@ -287,10 +333,10 @@ fn blocks<
         // Block `first` on, inside `dst` (`first` < `count`).
         let out = At(dst.add(first * block));
         pending = Some(pool.submit(
-            made.div_ceil(PIECE),
+            made.div_ceil(PSIZE),
             Box::new(move |piece| {
-                let from = piece * PIECE;
-                let to = (from + PIECE).min(made);
+                let from = piece * PSIZE;
+                let to = (from + PSIZE).min(made);
                 for k in from..to {
                     // SAFETY: value `k` of this chunk's buffer and its block
                     // in `dst`: no other piece touches them, nothing else
@@ -327,18 +373,48 @@ pub fn unpack(
     tables: &Tables,
     pool: Option<&Pool>,
 ) -> Result<(), Error> {
-    unpack_with(bc, src, dst, tables, pool, true)
+    let fast = fast_asked();
+    let way = if fast { Way::Any } else { Way::Wide };
+    unpack_with(bc, src, dst, tables, pool, way, fast)
 }
 
-/// [`unpack`]; `wide`: the lanes a round at once where the processor
-/// allows, else always one at a time (the tests take both).
+/// How the lanes run.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Way {
+    /// One lane step at a time ([`super::lanes`]).
+    One,
+    /// A round at once on AVX2 where the processor has it
+    /// ([`super::avx2`]), else one at a time.
+    Avx2,
+    /// A round at once on AVX-512 where the processor has it
+    /// ([`super::wide`]), else one at a time.
+    Wide,
+    /// AVX-512, else AVX2, else one at a time.
+    Any,
+}
+
+/// Whether BCPack unpacks the faster way (`VICTORY_BCPACK_FAST=1`; unset or
+/// anything else: as before): processors without AVX-512 run the lanes a
+/// round at once on AVX2 ([`super::avx2`]) instead of one step at a time,
+/// and BC7 blocks are resolved and packed in fewer steps
+/// ([`super::quick`]). The same bytes either way; a frame of walking's
+/// textures unpack in a fraction of the time (`traversal_streaming`).
+fn fast_asked() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BCPACK_FAST").is_some_and(|v| v == "1"))
+}
+
+/// [`unpack`], with the lanes run `way` and, if `quick`, BC7 blocks the
+/// way of [`super::quick`] (the tests and the benchmark take each).
 pub(super) fn unpack_with(
     bc: u8,
     src: &[u8],
     dst: &mut [u8],
     tables: &Tables,
     pool: Option<&Pool>,
-    wide: bool,
+    way: Way,
+    quick: bool,
 ) -> Result<(), Error> {
     let block = match bc {
         1 | 4 => 8,
@@ -358,79 +434,152 @@ pub(super) fn unpack_with(
         _ => (&[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4], 2),
     };
     let stride = widths.len() * per;
-    let mut records = vec![0u8; count * stride];
-    #[cfg(target_arch = "x86_64")]
-    let wide = wide
-        .then(|| super::wide::lanes(tables, widths, per, count, src, &mut records))
-        .flatten();
-    #[cfg(not(target_arch = "x86_64"))]
-    let wide: Option<Result<(), Error>> = wide.then_some(None).flatten();
-    match wide {
-        Some(result) => result?,
-        None => {
-            let mut next = src.iter().copied();
-            lanes(tables, widths, per, count, |_| next.next(), &mut records)?;
+    let need = count * stride;
+    let mut run_with_records = |records: &mut [u8]| -> Result<(), Error> {
+        #[cfg(target_arch = "x86_64")]
+        let wide = match way {
+            Way::One => None,
+            Way::Avx2 => super::avx2::lanes(tables, widths, per, count, src, records),
+            Way::Wide => super::wide::lanes(tables, widths, per, count, src, records),
+            Way::Any => super::wide::lanes(tables, widths, per, count, src, records)
+                .or_else(|| super::avx2::lanes(tables, widths, per, count, src, records)),
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let wide: Option<Result<(), Error>> = {
+            let _ = way;
+            None
+        };
+        match wide {
+            Some(result) => result?,
+            None => {
+                let mut next = src.iter().copied();
+                lanes(tables, widths, per, count, |_| next.next(), records)?;
+            }
         }
-    }
-    let t = tables;
-    // BC1-BC5 blocks pack in a few nanoseconds: handing chunks out costs
-    // more than it saves (BC1 181 MB/s alone, 132 with four helpers).
-    let pool = pool.filter(|_| matches!(bc, 6 | 7));
-    match bc {
-        1 => blocks(
-            &records,
-            stride,
-            dst,
-            block,
-            Plains::new(t, &t.bc1, &BC1, bc1_residual).resolver(),
-            bc1_pack,
-            pool,
-        ),
-        3 => blocks(
-            &records,
-            stride,
-            dst,
-            block,
-            Plains::new(t, &t.bc3, &BC3, bc3_residual).resolver(),
-            bc3_pack,
-            pool,
-        ),
-        4 => blocks(
-            &records,
-            stride,
-            dst,
-            block,
-            Plains::new(t, &t.bc4, &BC4, bc4_residual).resolver(),
-            bc4_pack,
-            pool,
-        ),
-        5 => blocks(
-            &records,
-            stride,
-            dst,
-            block,
-            Plains::new(t, &t.bc5, &BC5, bc5_residual).resolver(),
-            bc5_pack,
-            pool,
-        ),
-        6 => blocks(
-            &records,
-            stride,
-            dst,
-            block,
-            bc6_resolver(&t.bc6),
-            bc6_pack,
-            pool,
-        ),
-        _ => blocks(
-            &records,
-            stride,
-            dst,
-            block,
-            bc7_resolver(t),
-            |v: &Bc7Value, out: &mut [u8]| bc7_pack(&v.ep, &v.ix, v.prec, out),
-            pool,
-        ),
+        let t = tables;
+        // BC1-BC5 blocks pack in a few nanoseconds: handing chunks out costs
+        // more than it saves (BC1 181 MB/s alone, 132 with four helpers).
+        let pool = pool.filter(|_| matches!(bc, 6 | 7));
+        if quick {
+            return match bc {
+                1 => super::quick::bc1_blocks(records, dst, t),
+                3 => super::quick::bc3_blocks(records, dst, t),
+                4 => super::quick::bc4_blocks(records, dst, t),
+                5 => super::quick::bc5_blocks(records, dst, t),
+                6 => {
+                    thread_local! {
+                        static BC6_BUF: std::cell::RefCell<[Vec<super::quick::CompactBc6Value>; 2]> =
+                            const { std::cell::RefCell::new([Vec::new(), Vec::new()]) };
+                    }
+                    BC6_BUF.with_borrow_mut(|bufs| {
+                        blocks_chunked_with::<_, _, CHUNK_QUICK, PIECE_QUICK>(
+                            records,
+                            stride,
+                            dst,
+                            block,
+                            super::quick::bc6_resolver(&t.bc6),
+                            super::quick::bc6_pack,
+                            pool,
+                            bufs,
+                        )
+                    })
+                }
+                _ => {
+                    thread_local! {
+                        static BC7_BUF: std::cell::RefCell<[Vec<super::quick::CompactBc7Value>; 2]> =
+                            const { std::cell::RefCell::new([Vec::new(), Vec::new()]) };
+                    }
+                    BC7_BUF.with_borrow_mut(|bufs| {
+                        blocks_chunked_with::<_, _, CHUNK_QUICK, PIECE_QUICK>(
+                            records,
+                            stride,
+                            dst,
+                            block,
+                            super::quick::bc7_resolver(t),
+                            super::quick::bc7_pack,
+                            pool,
+                            bufs,
+                        )
+                    })
+                }
+            };
+        }
+        match bc {
+            1 => blocks(
+                records,
+                stride,
+                dst,
+                block,
+                Plains::new(t, &t.bc1, &BC1, bc1_residual).resolver(),
+                bc1_pack,
+                pool,
+            ),
+            3 => blocks(
+                records,
+                stride,
+                dst,
+                block,
+                Plains::new(t, &t.bc3, &BC3, bc3_residual).resolver(),
+                bc3_pack,
+                pool,
+            ),
+            4 => blocks(
+                records,
+                stride,
+                dst,
+                block,
+                Plains::new(t, &t.bc4, &BC4, bc4_residual).resolver(),
+                bc4_pack,
+                pool,
+            ),
+            5 => blocks(
+                records,
+                stride,
+                dst,
+                block,
+                Plains::new(t, &t.bc5, &BC5, bc5_residual).resolver(),
+                bc5_pack,
+                pool,
+            ),
+            6 => blocks(
+                records,
+                stride,
+                dst,
+                block,
+                bc6_resolver(&t.bc6),
+                bc6_pack,
+                pool,
+            ),
+            _ => blocks(
+                records,
+                stride,
+                dst,
+                block,
+                bc7_resolver(t),
+                |v: &Bc7Value, out: &mut [u8]| bc7_pack(&v.ep, &v.ix, v.prec, out),
+                pool,
+            ),
+        }
+    };
+    if quick {
+        thread_local! {
+            static RECORDS: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        RECORDS.with_borrow_mut(|buf| {
+            if buf.len() < need {
+                buf.resize(need, 0);
+            }
+            let result = run_with_records(&mut buf[..need]);
+            // Avoid retaining huge buffers indefinitely across threads.
+            if buf.capacity() > (2 << 20) && need <= (256 << 10) {
+                buf.truncate(256 << 10);
+                buf.shrink_to_fit();
+            }
+            result
+        })
+    } else {
+        let mut records = vec![0u8; need];
+        run_with_records(&mut records)
     }
 }
 
@@ -485,10 +634,10 @@ impl<'a, R: Fn(&Tables, &[u8]) -> Plain> Plains<'a, R> {
 
 /// A BC7 block resolved: what [`bc7_pack`] takes.
 #[derive(Clone, Copy, Default)]
-struct Bc7Value {
-    ep: Bc7Ep,
-    ix: Bc7Ix,
-    prec: [u8; 4],
+pub(super) struct Bc7Value {
+    pub(super) ep: Bc7Ep,
+    pub(super) ix: Bc7Ix,
+    pub(super) prec: [u8; 4],
 }
 
 fn bc7_resolver(t: &Tables) -> impl FnMut(usize, &[u8]) -> Result<Bc7Value, Error> + '_ {

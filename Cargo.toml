@@ -84,3 +84,13 @@ codegen-units = 1
 inherits = "release"
 lto = false
 codegen-units = 16
+
+# Fast compile-and-test iteration profile (`cargo build --profile dev-iter -p victory --features diagnostics`):
+# keeps runtime speed usable (opt-level 2) while skipping debug info and maximizing parallel codegen
+# to cut incremental rebuilds of large modules like host.rs and emit/lower.rs.
+[profile.dev-iter]
+inherits = "diag"
+opt-level = 2
+debug = false
+incremental = true
+codegen-units = 64

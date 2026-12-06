@@ -1080,6 +1080,16 @@ fn one_wave_pairs_for(native: &NativeProgram) -> bool {
         && CONTAINER_HASH.with_borrow(|hash| PROGRAMS.contains(&hash.as_str()))
 }
 
+/// Whether the paired form is turned off outright (`VICTORY_WAVE_PAIRS=0`, or a test's
+/// choice for its thread): forms that opt into it for their own programs keep out too.
+fn pairs_refused() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_PAIRS.get() {
+        return !on;
+    }
+    std::env::var_os("VICTORY_WAVE_PAIRS").is_some_and(|v| v == "0")
+}
+
 /// Whether the paired form is tried before an approximate form that takes the program
 /// (`VICTORY_WAVE_PAIRS_FIRST=1`; OFF by default: paired is tried only where no other form
 /// takes the program). A test can choose for its own thread.
@@ -1223,6 +1233,7 @@ fn emit_once(
         // (approximate: a tile-wide result becomes two half-tile ones);
         // `VICTORY_WAVE_LOCAL=idiom` refuses those instead.
         let strict = std::env::var_os("VICTORY_WAVE_LOCAL").is_some_and(|v| v == "idiom");
+        let local_order = switches::wave_local_order();
         let idiom = |p: &ir::Program, st: &structure::Structured| match idiom::wave_local(p, st) {
             Ok(()) => true,
             Err((offset, what)) => {
@@ -1339,6 +1350,32 @@ fn emit_once(
         };
         // exact first: each host wave on its own where that is exact (the idiom, every
         // form; no barriers), then the other exact forms; then approximate
+        // `VICTORY_WAVE_LOCAL_ORDER=1` ([`switches::wave_local_order`]): a program the local
+        // form takes as the allocation idiom gets each lane the console's slot only where the
+        // console wave stays whole, so the forms that keep it whole replace that local form
+        // where one of them translates the program; otherwise the local form stands. Only
+        // programs the local idiom form took change.
+        let in_order = |local: Result<(HostShader, Option<u32>), ShaderError>| {
+            if !local_order {
+                return local;
+            }
+            if !pairs_refused() && pairs_for(c) {
+                let again = paired(c, native, p, io, res);
+                report("paired lanes, console slot order", &again);
+                if done(&again) {
+                    return again;
+                }
+            }
+            if wide_option.as_ref().is_none_or(|v| v != "0") {
+                let base = forms[1].1.as_ref().or(forms[0].1.as_ref()).map_or(p, |f| &f.0);
+                let again = widen(c, native, base, why, false, true);
+                report("wave-wide branches, console slot order", &again);
+                if done(&again) {
+                    return again;
+                }
+            }
+            local
+        };
         for exact in [true, false] {
             if !exact {
                 // Before anything approximate, the exact forms that cost group barriers.
@@ -1402,7 +1439,7 @@ fn emit_once(
                     let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
                     report(&format!("local waves ({}), {name}", if exact { "idiom" } else { "APPROXIMATE" }), &local);
                     if done(&local) {
-                        return if exact { local } else { exactly(local) };
+                        return if exact { in_order(local) } else { exactly(local) };
                     }
                 }
             }
@@ -1410,7 +1447,7 @@ fn emit_once(
                 let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
                 report(if exact { "local waves (idiom)" } else { "local waves (APPROXIMATE)" }, &local);
                 if done(&local) {
-                    return if exact { local } else { exactly(local) };
+                    return if exact { in_order(local) } else { exactly(local) };
                 }
             }
         }
@@ -5250,6 +5287,7 @@ mod barycentric_tests {
             "VICTORY_F16_NEAREST",
             "VICTORY_EARLY_DEPTH",
             "VICTORY_GROUP_SYNC",
+            "VICTORY_WAVE_LOCAL_ORDER",
         ] {
             assert!(
                 switches.contains(&required),

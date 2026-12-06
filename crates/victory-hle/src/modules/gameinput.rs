@@ -188,6 +188,103 @@ fn mouse_invert_y() -> bool {
     *INVERT
 }
 
+/// `VICTORY_KBM_AUTO_LOOK=1` (with `VICTORY_KBM_PC=1`): mouse look locks by
+/// itself, as in a PC game, when the window gains focus with the cursor over
+/// it or on a left click inside it (that click is not passed on). F2 / `` ` ``
+/// still toggle it; Esc, P and the F1 menu still free the cursor. Off by default.
+fn kbm_auto_look() -> bool {
+    static ENABLED: LazyLock<bool> =
+        LazyLock::new(|| std::env::var("VICTORY_KBM_AUTO_LOOK").is_ok_and(|v| parse_env_flag(&v)));
+    *ENABLED
+}
+
+/// `VICTORY_KBM_WHEEL` (with `VICTORY_KBM_PC=1`): each mouse-wheel notch taps a
+/// pad button pair, (wheel up, wheel down). `1`/`dpad`: D-pad Left/Right;
+/// `shoulders`: LB/RB; `updown`: D-pad Up/Down. Unset or anything else: off.
+/// Which of these cycles weapons depends on the title's pad layout.
+fn kbm_wheel() -> Option<(u32, u32)> {
+    static MODE: LazyLock<Option<(u32, u32)>> =
+        LazyLock::new(|| wheel_buttons(&std::env::var("VICTORY_KBM_WHEEL").unwrap_or_default()));
+    *MODE
+}
+
+fn wheel_buttons(value: &str) -> Option<(u32, u32)> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "on" | "true" | "yes" | "dpad" => Some((LEFT, RIGHT)),
+        "shoulders" => Some((LEFT_SHOULDER, RIGHT_SHOULDER)),
+        "updown" => Some((UP, DOWN)),
+        _ => None,
+    }
+}
+
+/// Wheel delta the window procedure saw (`WM_MOUSEWHEEL`, 120 a notch;
+/// positive away from the user), taken by the poll thread.
+static WHEEL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// Called by `lifecycle` for each `WM_MOUSEWHEEL`; kept only while
+/// `VICTORY_KBM_PC` and `VICTORY_KBM_WHEEL` are on.
+pub(crate) fn add_wheel(delta: i16) {
+    if pc_kbm() && kbm_wheel().is_some() {
+        WHEEL.fetch_add(i32::from(delta), Ordering::Relaxed);
+    }
+}
+
+/// Turns wheel notches into button taps the title sees even at a low frame
+/// rate: each tap is held `HOLD`, then released `GAP` before the next.
+#[derive(Default)]
+struct WheelTaps {
+    /// Taps to come: positive wheel up, negative wheel down.
+    pending: i32,
+    /// Delta below one notch (high-resolution wheels).
+    rest: i32,
+    pressed: Option<(u32, Instant)>,
+    released_at: Option<Instant>,
+}
+
+impl WheelTaps {
+    const HOLD: Duration = Duration::from_millis(90);
+    const GAP: Duration = Duration::from_millis(60);
+    /// Taps queued at most: a fast spin does not queue seconds of taps.
+    const MAX: i32 = 4;
+
+    #[cfg(windows)]
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn step(&mut self, delta: i32, now: Instant, (up, down): (u32, u32)) -> u32 {
+        self.rest += delta;
+        let notches = self.rest / 120;
+        self.rest -= notches * 120;
+        self.pending = (self.pending + notches).clamp(-Self::MAX, Self::MAX);
+        if let Some((button, since)) = self.pressed {
+            if now.saturating_duration_since(since) < Self::HOLD {
+                return button;
+            }
+            self.pressed = None;
+            self.released_at = Some(now);
+            return 0;
+        }
+        if self.pending == 0
+            || self
+                .released_at
+                .is_some_and(|at| now.saturating_duration_since(at) < Self::GAP)
+        {
+            return 0;
+        }
+        let button = if self.pending > 0 { up } else { down };
+        self.pending -= self.pending.signum();
+        self.pressed = Some((button, now));
+        button
+    }
+}
+
+/// Whether auto mouse look locks now: on regaining focus with the cursor in
+/// the window, or on a new left click inside it.
+fn auto_lock_now(was_focused: bool, in_client: bool, lmb_down: bool, lmb_was_down: bool) -> bool {
+    in_client && (!was_focused || (lmb_down && !lmb_was_down))
+}
+
 /// Exponentially smoothed mouse-delta to right-stick velocity converter.
 ///
 /// The poll loop runs at 125 Hz (8 ms) while 3D gameplay may render at low
@@ -1491,6 +1588,11 @@ mod host {
         mouse_last_poll: Option<Instant>,
         mouse_look: MouseLook,
         mouse_buttons: MouseButtons,
+        /// Auto mouse look (`VICTORY_KBM_AUTO_LOOK`): whether the last poll
+        /// had focus, and the left button then.
+        look_focused: bool,
+        lmb_was_down: bool,
+        wheel: super::WheelTaps,
     }
 
     /// Whether the F1 settings menu is shown (`victory_gpu::SETTINGS_MENU_OPEN`).
@@ -1541,11 +1643,18 @@ mod host {
             self.mouse_last_poll = None;
             self.toggle_was_down = false;
             self.mouse_buttons.reset();
+            self.look_focused = false;
+            self.lmb_was_down = false;
+            self.wheel.reset();
+            super::WHEEL.store(0, Ordering::Relaxed);
         }
     }
 
     impl Source for Host {
         fn mouse(&mut self) -> Option<MouseState> {
+            if physical_input_blocked() {
+                return None;
+            }
             let delta = crate::modules::lifecycle::captured_mouse_delta()?;
             let menu_open = settings_menu_open();
             let buttons = if menu_open {
@@ -1640,7 +1749,7 @@ mod host {
         }
 
         fn mouse_pad(&mut self, active: bool) -> PadState {
-            if !pc_kbm() || !active || settings_menu_open() {
+            if physical_input_blocked() || !pc_kbm() || !active || settings_menu_open() {
                 self.disarm_mouse(foreground_window(), "stand-in inactive");
                 return PadState::default();
             }
@@ -1685,6 +1794,24 @@ mod host {
                 self.disarm_mouse(Some(hwnd), "cursor query failed");
                 return PadState::default();
             }
+
+            // Auto mouse look: lock as a PC game does, without F2.
+            let lmb_down = key_down(0x01);
+            if super::kbm_auto_look() && !self.mouse_locked {
+                let in_client =
+                    (c_left..c_right).contains(&pos.x) && (c_top..c_bottom).contains(&pos.y);
+                if super::auto_lock_now(self.look_focused, in_client, lmb_down, self.lmb_was_down) {
+                    self.set_mouse_locked(true, Some(hwnd));
+                    self.just_locked = true;
+                    self.mouse_look.reset();
+                    // The click that locked is not an attack: buttons count
+                    // again from their next press.
+                    self.mouse_buttons.reset();
+                    tracing::info!(on_click = self.look_focused, "mouse look locked (auto)");
+                }
+            }
+            self.look_focused = true;
+            self.lmb_was_down = lmb_down;
 
             let now = Instant::now();
             let dt = self
@@ -1752,6 +1879,10 @@ mod host {
             }
             if mmb {
                 pad.buttons |= RIGHT_STICK; // MMB: Look behind / Special (R3)
+            }
+            if let Some(buttons) = super::kbm_wheel() {
+                let delta = super::WHEEL.swap(0, Ordering::Relaxed);
+                pad.buttons |= self.wheel.step(delta, now, buttons);
             }
             pad
         }
@@ -1931,9 +2062,26 @@ mod host {
         }
     }
 
-    /// The foreground window is one of ours (the title's or our fallback).
+    /// `VICTORY_BLOCK_PHYSICAL_INPUT=1` (off by default): ignores physical
+    /// keyboard and mouse input while keeping scripted `VICTORY_KEYS` /
+    /// `VICTORY_KEYS_FILE` active, preventing desktop collisions during
+    /// automated test runs.
+    fn physical_input_blocked() -> bool {
+        static BLOCKED: LazyLock<bool> = LazyLock::new(|| {
+            std::env::var("VICTORY_BLOCK_PHYSICAL_INPUT").is_ok_and(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "on" | "yes"
+                )
+            })
+        });
+        *BLOCKED
+    }
+
+    /// The foreground window is one of ours (the title's or our fallback),
+    /// unless physical input is suppressed for an automated test run.
     fn focused() -> bool {
-        foreground_window().is_some()
+        !physical_input_blocked() && foreground_window().is_some()
     }
 
     /// Recenters the cursor at `(cx, cy)` and reads back its actual screen
@@ -2036,6 +2184,49 @@ mod tests {
                 PadState::default()
             }
         }
+    }
+
+    #[test]
+    fn wheel_notches_become_spaced_taps() {
+        let mut taps = WheelTaps::default();
+        let t0 = Instant::now();
+        let ms = |n| t0 + Duration::from_millis(n);
+        let pair = (LEFT, RIGHT);
+        // Two notches up: tap, release, gap, tap.
+        assert_eq!(taps.step(240, ms(0), pair), LEFT);
+        assert_eq!(taps.step(0, ms(50), pair), LEFT);
+        assert_eq!(taps.step(0, ms(95), pair), 0);
+        assert_eq!(taps.step(0, ms(120), pair), 0);
+        assert_eq!(taps.step(0, ms(160), pair), LEFT);
+        assert_eq!(taps.step(0, ms(260), pair), 0);
+        assert_eq!(taps.step(0, ms(400), pair), 0);
+        // Half notches add up; down taps the other button.
+        assert_eq!(taps.step(-60, ms(500), pair), 0);
+        assert_eq!(taps.step(-60, ms(510), pair), RIGHT);
+        // A fast spin queues at most MAX taps.
+        let mut spin = WheelTaps::default();
+        spin.step(120 * 50, ms(0), pair);
+        assert_eq!(spin.pending, WheelTaps::MAX - 1);
+    }
+
+    #[test]
+    fn wheel_modes_and_auto_lock() {
+        assert_eq!(wheel_buttons("1"), Some((LEFT, RIGHT)));
+        assert_eq!(
+            wheel_buttons(" Shoulders "),
+            Some((LEFT_SHOULDER, RIGHT_SHOULDER))
+        );
+        assert_eq!(wheel_buttons("updown"), Some((UP, DOWN)));
+        assert_eq!(wheel_buttons(""), None);
+        assert_eq!(wheel_buttons("0"), None);
+        // Focus regained over the window locks; outside it does not.
+        assert!(auto_lock_now(false, true, false, false));
+        assert!(!auto_lock_now(false, false, false, false));
+        // While focused, only a new left click inside locks.
+        assert!(!auto_lock_now(true, true, false, false));
+        assert!(!auto_lock_now(true, true, true, true));
+        assert!(auto_lock_now(true, true, true, false));
+        assert!(!auto_lock_now(true, false, true, false));
     }
 
     fn fake() -> (&'static Hub, Arc<Mutex<FakeHost>>) {

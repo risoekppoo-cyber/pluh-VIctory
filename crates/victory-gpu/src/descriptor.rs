@@ -2260,7 +2260,9 @@ pub(crate) fn slot_record_key(handle: u64) -> Option<u64> {
 }
 
 /// The title released `resource`: the views naming it go stale.
-pub(crate) fn forget(resource: usize) {
+/// `resource_is_buffer` avoids dereferencing `resource` (which may be a
+/// synthetic address in tests or an already-tearing-down resource).
+pub(crate) fn forget_with_kind(resource: usize, resource_is_buffer: bool) {
     #[cfg(windows)]
     WAITING
         .lock()
@@ -2284,13 +2286,20 @@ pub(crate) fn forget(resource: usize) {
         // The view's other resource (a counter) keeps a stale entry, which
         // `forget` of that resource skips.
         views.free.push(i);
-        if view.is_buffer() {
+        if resource_is_buffer || view.is_buffer_srv_uav() {
             forgot_any = true;
         }
     }
     if forgot_any {
         VIEWS_FORGOTTEN.fetch_add(1, std::sync::atomic::Ordering::Release);
     }
+}
+
+/// Convenience wrapper for callers (and unit tests) without a live `Resource`
+/// object; infers buffer kind from the view descriptor without dereferencing.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn forget(resource: usize) {
+    forget_with_kind(resource, false);
 }
 
 /// Checks whether a packed descriptor record key `(generation << 32) | i` is
@@ -2727,6 +2736,29 @@ static FUNCTIONS: Table<24> = {
     f[10] = start as *const (); // 0x50 GPU
     Table(f)
 };
+
+/// What `crate::microbench` times of descriptor records: no heap or view
+/// table is read or changed, and nothing calls it at run time.
+#[cfg(windows)]
+pub(crate) mod bench {
+    /// A constant buffer view named whole in its two record words and read
+    /// back, as a slot write and a draw's binding do; `None` where it would
+    /// be a table entry.
+    #[inline]
+    pub(crate) fn constant_round_trip(address: u64, size: u32) -> Option<(u64, u32)> {
+        let [low, high] = super::constant_words(address, size)?;
+        match super::constant_of(low, high & super::GENERATIONS) {
+            super::View::Constant(a, s) => Some((a, s)),
+            _ => None,
+        }
+    }
+
+    /// The heap slots a changed byte range covers (`changed_slots`).
+    #[inline]
+    pub(crate) fn changed_slots(from: usize, end: usize, start: usize, step: u64, count: u32) -> std::ops::Range<u64> {
+        super::changed_slots(from, end, start, step, count)
+    }
+}
 
 #[cfg(test)]
 mod tests {

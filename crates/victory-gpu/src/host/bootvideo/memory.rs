@@ -23,13 +23,22 @@ pub(super) struct Private {
 impl Private {
     /// Now, just before the video starts.
     pub(super) fn before() -> Private {
-        let before = private_bytes();
+        Private::from(private_bytes())
+    }
+
+    /// Counted from `before` bytes (`None`: the system did not say).
+    fn from(before: Option<u64>) -> Private {
         Private { before, peak: before.unwrap_or(0) }
     }
 
     /// A present while it plays: the peak kept.
     pub(super) fn look(&mut self) {
-        if let Some(now) = private_bytes() {
+        self.saw(private_bytes());
+    }
+
+    /// The private bytes `now` (if the system said), into the peak.
+    fn saw(&mut self, now: Option<u64>) {
+        if let Some(now) = now {
             self.peak = self.peak.max(now);
         }
     }
@@ -61,16 +70,37 @@ impl Private {
 mod tests {
     use super::*;
 
+    /// The bookkeeping, on given numbers: the process's private bytes are
+    /// the whole process's, which tests running beside this one raise and
+    /// lower at any moment (a 64 MB buffer freed on another thread between
+    /// `before` and `look` made "64 MB held" read as less, run in parallel).
     #[test]
     fn the_peak_is_kept_and_counted_from_before() {
+        const MB: u64 = 1 << 20;
+        let mut private = Private::from(Some(100 * MB));
+        private.saw(Some(164 * MB));
+        private.saw(Some(120 * MB));
+        private.saw(None);
+        assert_eq!(private.more(), Some(64 * MB as i64), "the peak, not the last look");
+        let mut fewer = Private::from(Some(100 * MB));
+        fewer.saw(Some(90 * MB));
+        assert_eq!(fewer.more(), Some(0), "the peak starts at before");
+        let mut unknown = Private::from(None);
+        unknown.saw(Some(10 * MB));
+        assert_eq!(unknown.more(), None, "nothing counted without a before");
+        unknown.say("test", "frames");
+    }
+
+    /// The system's own numbers: known, and never below before (whatever
+    /// other tests allocate or free meanwhile).
+    #[test]
+    fn the_system_says_the_private_bytes() {
         assert!(private_bytes().is_some_and(|b| b > 0), "the system says");
         let mut private = Private::before();
-        let held: Vec<u8> = vec![1; 64 << 20];
+        let held: Vec<u8> = vec![1; 16 << 20];
         private.look();
         drop(std::hint::black_box(held));
-        private.look();
-        let more = private.more().expect("known");
-        assert!(more >= 60 << 20, "{more} bytes more, with 64 MB held for a while");
+        assert!(private.more().is_some_and(|more| more >= 0), "{:?}", private.more());
         private.say("test", "frames");
     }
 }

@@ -1,6 +1,12 @@
-# Store text with LF in the repository; Git converts to the platform's line
-# endings on checkout.
+# Store text with LF in the repository; keep Rust sources LF on Windows too so
+# worktree/branch merges in large files (host.rs, emit/lower.rs) never hit
+# whole-file CRLF conflicts.
 * text=auto
+*.rs   text eol=lf
+*.toml text eol=lf
+*.py   text eol=lf
+*.md   text eol=lf
+*.json text eol=lf
 
 # Scripts that must keep a specific line ending.
 *.sh   text eol=lf

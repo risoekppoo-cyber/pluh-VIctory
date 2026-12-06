@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
+pub(crate) mod ops_ring;
 pub(crate) mod trigger;
 
 /// The folder frames go to, if capturing.
@@ -78,10 +79,25 @@ fn listed_by(
 /// lines of different lists interleave; each names its list). The file
 /// says which pass writes which target, to find the pass whose output
 /// stays empty.
+///
+/// With `VICTORY_OPS_ASYNC_CAPTURE=1` every line also goes into the ring of
+/// the last frames ([`ops_ring`]), whatever the frame: nothing is listed for
+/// it, so no present waits.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn op(list: usize, what: impl FnOnce() -> String) {
-    use std::io::Write;
     let frame = crate::queue::presented() + 1;
+    if ops_ring::on() {
+        let what = what();
+        ops_ring::record(frame, list, &what);
+        return op_of(frame, list, move || what);
+    }
+    op_of(frame, list, what);
+}
+
+/// [`op`] for `frame`, the frame being recorded.
+#[cfg(feature = "diagnostics")]
+fn op_of(frame: u64, list: usize, what: impl FnOnce() -> String) {
+    use std::io::Write;
     if !listed(frame) {
         // Before the world: the last lines are kept, and written out when
         // it starts (`before-world-ops.txt`): what the title drew just
@@ -1275,6 +1291,28 @@ pub(crate) fn probes_flush(frame: u64) {
 
 #[cfg(test)]
 mod tests {
+    /// `VICTORY_OPS_ASYNC_CAPTURE` unset: an op of a frame nobody listed is
+    /// not even formatted, nothing is kept, and no frame becomes listed.
+    #[test]
+    fn ops_cost_nothing_with_the_ring_off() {
+        let set = [
+            "VICTORY_OPS_ASYNC_CAPTURE",
+            "VICTORY_CAPTURE",
+            "VICTORY_CAPTURE_FRAMES",
+            "VICTORY_CAPTURE_WORLD",
+            "VICTORY_CAPTURE_BURST",
+            "VICTORY_DUMP_TRIGGER",
+        ];
+        if set.iter().any(|v| std::env::var_os(v).is_some()) {
+            return;
+        }
+        assert!(!super::ops_ring::on());
+        super::op(0x10, || panic!("formatted with nothing to keep it"));
+        super::ops_ring::at_present(1);
+        super::ops_ring::pulse(crate::framelog::Pulse { frame: 1, cells: 1, d_in: None, d_out: None });
+        assert!((0..64).all(|n| !super::listed(n)));
+    }
+
     #[test]
     fn crc_matches_the_png_check_value() {
         assert_eq!(super::crc32(b"IEND"), 0xae42_6082);

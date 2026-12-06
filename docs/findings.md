@@ -248,3 +248,55 @@ Uncapped, frames take 16 to 40 ms one after another, which shows as
 microstutter at about 34 fps. The launcher's 30 cap evens them out;
 `VICTORY_PACE_STEADY` makes it worse. The few frames over 50 ms come with new
 textures streaming in.
+
+## World-traversal CPU and VRAM bottlenecks (offline & D3D12 microbenchmarks)
+
+Measured on Ryzen 7 9800X3D (8C/16T) + RTX 5080 (16 GB) using workloads
+calibrated from `victory-pluh-play-20261203-002409` (717–1,459 MB of texture
+uploads per 5 s window -> up to 9.73 MB/frame at 30 fps; 5,891 buffer refresh
+checks/frame, 86 % clean; up to 229 MiB/frame view-texture hashing). Full live
+Boat Scene gameplay runs are not shown here yet; every optimization is gated
+behind an opt-in `VICTORY_...` switch (off by default):
+
+- **`VICTORY_BCPACK_FAST=1`** (`victory_formats::bcpack::traversal::traversal_streaming`):
+  16-lane AVX2 rANS decoder (single-register `packus`-order bucket search,
+  exact 16-bit reciprocal division via `mulhi_epu16` + 1-step remainder
+  correction, compact `__m128i` `latch`/`out_b`/`row_b`, zero-alloc TLS
+  scratch) + SWAR BC1/BC3/BC4/BC5 and SSE2/mode-specialized BC6H/BC7 resolvers
+  and packers (`CHUNK_QUICK = 512`, `PIECE_QUICK = 128`). Cuts a slow-PC
+  (4-core, no AVX-512) frame of walking from **194.97 ms to 38.62 ms (-80.2 %,
+  5.05×)**, 1-core from **195.52 ms to 40.30 ms (-79.4 %)**, and AVX-512 from
+  **63.16 ms to 36.30 ms (-42.5 %)**.
+  *What did not work:* `ceil(65536 / f)` alone overestimates the 16-bit
+  quotient for 65,488 values of `f` (floor reciprocal + 1-step `min_epu16`
+  correction has 0 mismatches across the entire `u16` domain); adding branches
+  on `complete` or a nested `r5` bucket test regressed AVX2 lanes by ~1.6 ms
+  due to branch mispredictions and was reverted.
+- **`VICTORY_DETILE_FAST=1`** (`victory_formats::texture::tests::traversal_detiling`):
+  Zero-alloc tile-major detiling in 4-row micro-tile strips for non-tail thin
+  2D mips. Cuts `14.68 MB` of BC7/BC5/BC1/BC4/BC3 detiling from **0.432 ms to
+  0.251 ms (-41.9 %, 1.72×)**, reaching ~60 GB/s (up to **-57.6 %** on
+  `SW_64KB_S` BC7).
+- **`VICTORY_HASH_SIMD=1`** (`victory_gpu::texture::allocation_costs::traversal_texture_digest`):
+  4-accumulator 128-byte/iter AVX2 128-bit digest. Cuts view-texture hashing
+  from **1.58 ms to 0.78 ms (-50.7 %, 67.3 GB/s)** at 50 MiB/frame and from
+  **7.81 ms to 4.42 ms (-43.5 %, 54.4 GB/s)** at the 229 MiB/frame peak.
+- **`VICTORY_POOL_FENCE_REUSE=1`** (`victory_gpu::pool::tests::traversal_pool_reuse`):
+  Drops the extra 2,500 ms post-fence wall-clock `REST` delay while keeping the
+  GPU submission fence gate (`begun <= finished`) intact. At 143–292 MB/s
+  streaming churn (2-frame GPU fence lag, 256 MiB working set), the 2.5 s delay
+  kept **600–805 MiB avg (606–811 MiB peak)** of already-finished VRAM tied up;
+  fence-only reuse drops dead post-fence VRAM to **0.0 MiB** and cuts peak pool
+  VRAM from **896–1,152 MiB to 320 MiB (-64.3 % to -72.2 %)**.
+- **`VICTORY_ANNOUNCE_UPLOADS=1`** & **`VICTORY_SHADOW_SIMD=1`**
+  (`victory_gpu::shadow::parallel_cut_tests::traversal_announced_uploads`):
+  For verified write-combined CPU-written buffers (`5,891` checks/frame, `825`
+  dirty 256 B–2 KiB writes on real D3D12 hardware), announcement-driven uploads
+  cut CPU refresh + submission from **4.526 ms to 0.455 ms (-89.9 %, 9.94×)**
+  and GPU queue wait from **0.121 ms to 0.095 ms (-21.2 %)**; AVX2
+  `changed_runs` cuts `12 MiB` 50%-dirty page diffing from **0.344 ms to
+  0.205 ms (-40.5 %, 1.68×)**.
+- **Water shader replacement note:** External LARP shader sources are not
+  present in this repository (existing water optimizations here are
+  `VICTORY_PAIRED_WATER=1` for paired water shaders and
+  `VICTORY_WATER_BLOCK_COPY=1` for water height-map detiling).

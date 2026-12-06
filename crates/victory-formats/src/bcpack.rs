@@ -17,6 +17,11 @@ use std::fmt;
 mod fast;
 #[cfg(test)]
 mod synth;
+#[cfg(all(test, target_arch = "x86_64"))]
+mod traversal;
+#[cfg(target_arch = "x86_64")]
+mod avx2;
+mod quick;
 #[cfg(target_arch = "x86_64")]
 mod wide;
 
@@ -1866,6 +1871,47 @@ mod tests {
         }
     }
 
+    /// The AVX2 lanes take the same bytes and give the same records and
+    /// errors as one lane at a time, on what [`wide_lanes_match_one_lane_at_a_time`]
+    /// takes.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx2_lanes_match_one_lane_at_a_time() {
+        if !avx2::available() {
+            eprintln!("no AVX2 here: the AVX2 lanes cannot run");
+            return;
+        }
+        let check = |t: &Tables, bc: u8, src: &[u8], blocks: usize, what: &str| {
+            let (widths, per, _) = synth::layout(bc);
+            let mut want = vec![0u8; blocks * widths.len() * per];
+            let mut next = src.iter().copied();
+            let expected = lanes(t, widths, per, blocks, |_| next.next(), &mut want);
+            let mut got = vec![0u8; want.len()];
+            let result = avx2::lanes(t, widths, per, blocks, src, &mut got).unwrap();
+            assert_eq!(result, expected, "BC{bc} {what}: result");
+            assert!(got == want, "BC{bc} {what}: records");
+        };
+        let mut rng = synth::Rng(0xa2a2);
+        for t in [synth::uniform_tables(), Tables::builtin().unwrap()] {
+            for bc in [1, 3, 4, 5, 6, 7] {
+                for (k, blocks) in [1, 2, 3, 17, 300, 2000, 9000].into_iter().enumerate() {
+                    let (src, _) = synth::stream(&t, bc, blocks, 1000 * u64::from(bc) + k as u64);
+                    check(&t, bc, &src, blocks, "whole");
+                    check(&t, bc, &src[..src.len() * 2 / 3], blocks, "cut short");
+                    let mut bad = src.clone();
+                    let at = rng.below(bad.len() as u64) as usize;
+                    bad[at] ^= 1 << rng.below(8);
+                    check(&t, bc, &bad, blocks, "a bit changed");
+                }
+                for round in 0..200 {
+                    let len = rng.below(3000) as usize;
+                    let noise: Vec<u8> = (0..len).map(|_| rng.next() as u8).collect();
+                    check(&t, bc, &noise, 1 + round % 60, "noise");
+                }
+            }
+        }
+    }
+
     /// What a decode came to: its result, or a panic.
     #[derive(Debug, PartialEq)]
     enum Outcome {
@@ -1878,7 +1924,7 @@ mod tests {
             .map_or(Outcome::Panicked, Outcome::Done)
     }
 
-    /// `unpack` alone and with `pool` (lanes a round at once if `wide`)
+    /// `unpack` alone and with `pool` (lanes run `way`)
     /// against `decode` on `src`, each from the same destination bytes: the
     /// same outcome, panics included, and the same bytes left. `decode`'s.
     #[allow(clippy::too_many_arguments)]
@@ -1890,7 +1936,7 @@ mod tests {
         what: &str,
         rng: &mut synth::Rng,
         pool: &Pool,
-        wide: bool,
+        (way, quick): (fast::Way, bool),
     ) -> Outcome {
         let (_, _, block) = synth::layout(bc);
         let before: Vec<u8> = (0..blocks * block).map(|_| rng.next() as u8).collect();
@@ -1898,13 +1944,13 @@ mod tests {
         let expected = outcome(|| decode(bc, src, &mut want, t));
         for pool in [None, Some(pool)] {
             let mut got = before.clone();
-            let result = outcome(|| fast::unpack_with(bc, src, &mut got, t, pool, wide));
+            let result = outcome(|| fast::unpack_with(bc, src, &mut got, t, pool, way, quick));
             let how = if pool.is_some() { "helpers" } else { "alone" };
             assert_eq!(
                 result, expected,
-                "BC{bc} {what} ({how}, wide {wide}): outcome"
+                "BC{bc} {what} ({how}, {way:?}, quick {quick}): outcome"
             );
-            assert!(got == want, "BC{bc} {what} ({how}, wide {wide}): bytes");
+            assert!(got == want, "BC{bc} {what} ({how}, {way:?}, quick {quick}): bytes");
         }
         expected
     }
@@ -1969,7 +2015,7 @@ mod tests {
     /// block shape among the codes, with the mode 0 words of the base's
     /// fixes (each decodes), and with each word that is no shape; refused
     /// formats and sizes. A helper packs some of the BC6H and BC7 blocks.
-    fn differential(wide: bool) {
+    fn differential(way: (fast::Way, bool)) {
         let pool = Pool::new(3, "bcpack test", || {});
         let mut rng = synth::Rng(0xdec0de);
         for t in [synth::uniform_tables(), Tables::builtin().unwrap()] {
@@ -1978,7 +2024,7 @@ mod tests {
                     let seed = 7000 * u64::from(bc) + k as u64;
                     let (src, _) = synth::stream(&t, bc, blocks, seed);
                     let mut check = |src: &[u8], blocks: usize, what: &str| {
-                        alike(&t, bc, src, blocks, what, &mut rng, &pool, wide)
+                        alike(&t, bc, src, blocks, what, &mut rng, &pool, way)
                     };
                     assert_eq!(check(&src, blocks, "whole"), Outcome::Done(Ok(())));
                     check(&src[..src.len() * 3 / 4], blocks, "cut short");
@@ -2005,7 +2051,7 @@ mod tests {
                         "noise",
                         &mut rng,
                         &pool,
-                        wide,
+                        way,
                     );
                 }
             }
@@ -2021,7 +2067,7 @@ mod tests {
             "every block shape",
             &mut rng,
             &pool,
-            wide,
+            way,
         );
         assert_eq!(done, Outcome::Done(Ok(())));
         for word in MODE_0_WORDS.into_iter().chain(NOT_BC7_SHAPES) {
@@ -2029,7 +2075,7 @@ mod tests {
             let t = bc7_tables(&words).unwrap();
             let (src, _) = synth::stream(&t, 7, 10000, u64::from(word));
             let what = format!("with {word:#06x}");
-            let done = alike(&t, 7, &src, 10000, &what, &mut rng, &pool, wide);
+            let done = alike(&t, 7, &src, 10000, &what, &mut rng, &pool, way);
             if MODE_0_WORDS.contains(&word) {
                 assert_eq!(done, Outcome::Done(Ok(())), "{what}");
             }
@@ -2040,7 +2086,7 @@ mod tests {
         for (bc, len) in [(2, 16), (0, 16), (8, 16), (1, 0), (1, 12), (7, 8)] {
             let (mut a, mut b) = (vec![1u8; len], vec![1u8; len]);
             assert_eq!(
-                fast::unpack_with(bc, &[0; 64], &mut a, &t, Some(&pool), wide),
+                fast::unpack_with(bc, &[0; 64], &mut a, &t, Some(&pool), way.0, way.1),
                 decode(bc, &[0; 64], &mut b, &t)
             );
             assert!(a == b);
@@ -2051,7 +2097,8 @@ mod tests {
     /// lanes one at a time.
     #[test]
     fn unpack_matches_decode_bit_for_bit() {
-        differential(false);
+        differential((fast::Way::One, false));
+        differential((fast::Way::One, true));
     }
 
     /// [`differential`] with the lanes a round at once. Reported ignored
@@ -2067,7 +2114,19 @@ mod tests {
             wide::available(),
             "the build found AVX-512 but the processor has none"
         );
-        differential(true);
+        differential((fast::Way::Wide, false));
+        differential((fast::Way::Wide, true));
+    }
+
+    /// [`differential`] with the lanes a round at once on AVX2.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn unpack_with_avx2_lanes_matches_decode_bit_for_bit() {
+        if !avx2::available() {
+            eprintln!("no AVX2 here: the AVX2 lanes cannot run");
+            return;
+        }
+        differential((fast::Way::Avx2, true));
     }
 
     /// A dictionary entry stands in for a block the decoder made: a set with

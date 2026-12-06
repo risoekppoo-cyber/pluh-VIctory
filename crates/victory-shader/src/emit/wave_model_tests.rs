@@ -957,22 +957,83 @@ fn allocation_with_atomic() -> Vec<u32> {
     a.finish()
 }
 
-/// [`allocation_with_atomic`] with the asking lanes in one half only, across the halves,
-/// one lane either side of the boundary, all and none (base 1000 + s0).
-#[test]
-fn the_probe_allocation_pass_order_gives_each_asking_lane_the_consoles_slot() {
-    let cases: Vec<[u32; 4]> = [(0, 64), (40, 64), (32, 64), (3, 20), (0, 32), (31, 33), (32, 33), (63, 64), (10, 10), (20, 45)]
+/// The asking lanes of [`allocation_with_atomic`]'s cases (s0 <= t < s1): in one half only,
+/// across the halves, one lane either side of the boundary, all and none (base 1000 + s0).
+fn allocation_cases() -> Vec<[u32; 4]> {
+    [(0, 64), (40, 64), (32, 64), (3, 20), (0, 32), (31, 33), (32, 33), (63, 64), (10, 10), (20, 45)]
         .iter()
         .map(|&(lo, hi)| [lo, hi, 1000 + lo, 0])
-        .collect();
-    let f = Fixture {
+        .collect()
+}
+
+fn allocation_fixture() -> Fixture<'static> {
+    Fixture {
         name: "allocation with atomic",
         words: allocation_with_atomic(),
         slots: &ATOMIC_SLOTS,
         has: &["v_mbcnt_hi_u32_b32", "s_ff1_i32_b64", "s_bcnt1_i32_b64", "buffer_atomic_add", "v_readfirstlane_b32", "v_permlanex16_b32"],
         card: true,
+    }
+}
+
+/// `VICTORY_WAVE_LOCAL_ORDER=1`: the program is taken in a form that keeps the console wave
+/// whole, so one atomic reserves the wave's slots and each asking lane gets the console's.
+/// (Without it the local-wave form takes the program: each half reserves its own slots, and
+/// the half that reaches the counter first gets the lower ones; see the test below.)
+#[test]
+fn the_probe_allocation_pass_order_gives_each_asking_lane_the_consoles_slot() {
+    let found = super::switches::with_switches(&[("VICTORY_WAVE_LOCAL_ORDER", "1")], || {
+        family(&allocation_fixture(), &allocation_cases())
+    });
+    verdict(found);
+}
+
+/// The default (local-wave) form of [`allocation_with_atomic`]: the slots may be in another
+/// order than the console's (each half's atomic of its own), but every asking lane gets a slot
+/// of its own, the slots are the console's set, and the counter is the console's.
+#[test]
+fn the_local_allocation_gives_each_asking_lane_a_slot_of_its_own() {
+    let f = allocation_fixture();
+    let native = native(&f.words);
+    let Ok(shader) = translated(&native) else {
+        panic!("the local-wave form takes the allocation idiom");
     };
-    verdict(family(&f, &cases));
+    let dwords = f.slots.len() * LANES;
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    for k in allocation_cases() {
+        let want = console(&f.words, &k, dwords);
+        let Some(got) = dispatched(&shader, k, dwords, f.card) else {
+            return;
+        };
+        let (lo, hi) = (k[0] as usize, k[1] as usize);
+        let mut a: Vec<u32> = want[lo..hi].to_vec();
+        let mut b: Vec<u32> = got[lo..hi].to_vec();
+        a.sort_unstable();
+        b.sort_unstable();
+        assert_eq!(a, b, "{k:?}: the slots of the asking lanes");
+        assert_eq!(want[LANES], got[LANES], "{k:?}: the counter");
+    }
+}
+
+/// The switch changes only programs the local-wave form takes as the allocation idiom, and
+/// changes their translation: the two must not share a cached translation
+/// (`switches::KEYED`).
+#[test]
+fn the_console_slot_order_switch_changes_the_allocation_translation() {
+    assert!(super::switches::KEYED.contains(&"VICTORY_WAVE_LOCAL_ORDER"));
+    let alloc = native(&allocation_with_atomic());
+    let local = translated(&alloc).expect("local-wave form");
+    let ordered = super::switches::with_switches(&[("VICTORY_WAVE_LOCAL_ORDER", "1")], || translated(&alloc))
+        .expect("a form that keeps the console wave whole");
+    assert_ne!(local.dxil, ordered.dxil);
+    assert_eq!(required_wave(&ordered.dxil), Some(32));
+    // a program that is no allocation idiom is untouched
+    let other = native(&per_lane_loop(true));
+    let (a, b) = (
+        translated(&other).map(|s| s.dxil),
+        super::switches::with_switches(&[("VICTORY_WAVE_LOCAL_ORDER", "1")], || translated(&other).map(|s| s.dxil)),
+    );
+    assert_eq!(a.ok(), b.ok());
 }
 
 /// The model's reading of the pass's order.

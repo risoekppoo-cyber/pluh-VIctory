@@ -1968,7 +1968,7 @@ fn cast_volumes() -> bool {
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
     static VOLUMES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *VOLUMES.get_or_init(|| {
-        if std::env::var_os("VICTORY_ALIAS_CAST_3D").is_none_or(|v| v != "1") {
+        if !cast_volumes_asked(std::env::var_os("VICTORY_ALIAS_CAST_3D").as_deref()) {
             return false;
         }
         let Some(host) = crate::host::host() else {
@@ -1993,6 +1993,28 @@ fn cast_volumes() -> bool {
     })
 }
 
+/// `VICTORY_ALIAS_CAST_3D`: asked for with `=1` alone; off by default and
+/// with any other value.
+#[cfg(windows)]
+fn cast_volumes_asked(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| v == "1")
+}
+
+/// Whether a texture described by `desc` is one [`castable_texture`] makes
+/// castable: written as [`CAST_WRITTEN`] by unordered access, one sample,
+/// and a 2D texture, or a volume when `volumes` says
+/// (`VICTORY_ALIAS_CAST_3D`, [`cast_volumes`]; asked only for a volume).
+#[cfg(windows)]
+fn castable_shape(desc: &ResourceDesc, volumes: impl FnOnce() -> bool) -> bool {
+    const TEXTURE2D: u32 = 3;
+    const TEXTURE3D: u32 = 4;
+    const UNORDERED: u32 = 4;
+    desc.format == CAST_WRITTEN
+        && desc.flags & UNORDERED != 0
+        && desc.sample_count <= 1
+        && (desc.dimension == TEXTURE2D || desc.dimension == TEXTURE3D && volumes())
+}
+
 /// A committed texture written as [`CAST_WRITTEN`] by unordered access
 /// that views of [`CAST_READ`] can show. `VICTORY_ALIAS_CAST_3D=1` also
 /// tries this for volumes, so fog can read the writer without alias copies.
@@ -2005,15 +2027,7 @@ fn castable_texture(
 ) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
-    const TEXTURE2D: u32 = 3;
-    const TEXTURE3D: u32 = 4;
-    const UNORDERED: u32 = 4;
-    if !cast_on()
-        || desc.format != CAST_WRITTEN
-        || desc.flags & UNORDERED == 0
-        || desc.sample_count > 1
-        || !(desc.dimension == TEXTURE2D || desc.dimension == TEXTURE3D && cast_volumes())
-    {
+    if !cast_on() || !castable_shape(desc, cast_volumes) {
         return None;
     }
     // The layout the legacy state is (interop of the two kinds of barriers).
@@ -4318,7 +4332,10 @@ impl Drop for Resource {
             }
         }
         crate::texture::forget(std::ptr::from_ref::<Resource>(self) as usize);
-        crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
+        crate::descriptor::forget_with_kind(
+            std::ptr::from_ref::<Resource>(self) as usize,
+            self.desc.dimension == BUFFER,
+        );
         if self.desc.dimension == BUFFER {
             crate::shadow::unregister(
                 std::ptr::from_ref::<Resource>(self) as usize,
@@ -6624,6 +6641,68 @@ float4 lit() : SV_Target { return 1.0; }
                 ..Default::default()
             };
             assert_eq!(supports_rgb9e5_alias(&options), direct);
+        }
+    }
+
+    /// `VICTORY_ALIAS_CAST_3D` (564d990, not yet seen in game): asked for
+    /// by `=1` alone, so volumes are made castable only when asked.
+    #[cfg(windows)]
+    #[test]
+    fn alias_cast_3d_is_off_unless_asked_for_with_1() {
+        use std::ffi::OsStr;
+        assert!(!cast_volumes_asked(None), "off by default");
+        for value in ["0", "", "true", "on", " 1", "1 ", "01"] {
+            assert!(!cast_volumes_asked(Some(OsStr::new(value))), "{value:?}");
+        }
+        assert!(cast_volumes_asked(Some(OsStr::new("1"))));
+        // In this process the switch is not set (the test runner does not
+        // set it): the volumes stay on their copy path, GPU or not.
+        if std::env::var_os("VICTORY_ALIAS_CAST_3D").is_none() {
+            assert!(!cast_volumes(), "default off: no volume made castable");
+        }
+    }
+
+    /// Which textures [`castable_texture`] takes, the switch off and on: a
+    /// 2D texture as before (the switch not even asked), a volume only with
+    /// it on, and nothing else either way (another format, no unordered
+    /// access, several samples, a buffer or a 1D texture).
+    #[cfg(windows)]
+    #[test]
+    fn alias_cast_3d_adds_volumes_and_nothing_else() {
+        let desc = |dimension: u32, format: u32, flags: u32, samples: u32| ResourceDesc {
+            dimension,
+            alignment: 0,
+            width: 16,
+            height: 16,
+            depth_or_array_size: if dimension == 4 { 3 } else { 1 },
+            mip_levels: 1,
+            format,
+            sample_count: samples,
+            sample_quality: 0,
+            layout: 0,
+            flags,
+        };
+        let not_asked = || -> bool { panic!("the volume switch asked for a texture that is not a volume") };
+        let (off, on) = (|| false, || true);
+        // 2D: the same with the switch off or on, and the switch not asked.
+        assert!(castable_shape(&desc(3, CAST_WRITTEN, 4, 1), not_asked));
+        assert!(castable_shape(&desc(3, CAST_WRITTEN, 4 | 1, 0), not_asked), "target and unordered");
+        // Volumes: only with the switch on.
+        assert!(!castable_shape(&desc(4, CAST_WRITTEN, 4, 1), off), "default off");
+        assert!(castable_shape(&desc(4, CAST_WRITTEN, 4, 1), on));
+        // Never, either way, and the switch not asked.
+        for d in [
+            desc(4, CAST_READ, 4, 1),
+            desc(4, CAST_WRITTEN, 0, 1),
+            desc(4, CAST_WRITTEN, 1, 1),
+            desc(4, CAST_WRITTEN, 4, 4),
+            desc(3, CAST_WRITTEN, 4, 4),
+            desc(3, 2, 4, 1),
+        ] {
+            assert!(!castable_shape(&d, not_asked), "{d:?}");
+        }
+        for dimension in [BUFFER, 2] {
+            assert!(!castable_shape(&desc(dimension, CAST_WRITTEN, 4, 1), on), "dimension {dimension}");
         }
     }
 

@@ -51,6 +51,14 @@ pub(crate) fn on() -> bool {
     path().is_some()
 }
 
+/// The folder the frame log is in (`VICTORY_OPS_ASYNC_CAPTURE` writes there
+/// without a `VICTORY_CAPTURE` folder).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn folder() -> Option<std::path::PathBuf> {
+    let parent = path()?.parent()?;
+    Some(if parent.as_os_str().is_empty() { std::path::PathBuf::from(".") } else { parent.to_path_buf() })
+}
+
 /// Events counted where they happen, reported per frame.
 #[derive(Clone, Copy)]
 pub(crate) enum E {
@@ -383,6 +391,64 @@ pub(crate) fn picture(p: &Picture) {
     }
     line.0.push('}');
     write_lines(&[line.0]);
+    // `VICTORY_OPS_ASYNC_CAPTURE=1`: the ops around a pulsed frame written
+    // out on a thread of their own ([`crate::capture::ops_ring`]). Off: one
+    // `OnceLock` read.
+    #[cfg(windows)]
+    if crate::capture::ops_ring::on() {
+        static LAST: Mutex<Option<(u64, f32)>> = Mutex::new(None);
+        let found = {
+            let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+            let found = pulse_of(p, *last);
+            *last = p.d_luma.map(|d| (p.frame, d));
+            found
+        };
+        if let Some(pulse) = found {
+            crate::capture::ops_ring::pulse(pulse);
+        }
+    }
+}
+
+/// A frame whose brightness pulsed for one frame: cells brighter or darker
+/// than in the frames either side, which agree.
+#[cfg(feature = "diagnostics")]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Pulse {
+    pub(crate) frame: u64,
+    /// Cells of the grid that pulsed.
+    pub(crate) cells: usize,
+    /// Change of the mean brightness into the frame and out of it.
+    pub(crate) d_in: Option<f32>,
+    pub(crate) d_out: Option<f32>,
+}
+
+#[cfg(feature = "diagnostics")]
+impl Pulse {
+    /// `bright` (dim, bright, dim), `dark` (bright, dim, bright) or `mixed`
+    /// (by the mean; the cells may differ).
+    pub(crate) fn kind(&self) -> &'static str {
+        match (self.d_in, self.d_out) {
+            (Some(i), Some(o)) if i > 0.0 && o < 0.0 => "bright",
+            (Some(i), Some(o)) if i < 0.0 && o > 0.0 => "dark",
+            _ => "mixed",
+        }
+    }
+}
+
+/// The pulse judged with picture `p` (the middle of the three it closes), if
+/// any; `last`: the frame and mean change of the picture before `p`.
+#[cfg(feature = "diagnostics")]
+fn pulse_of(p: &Picture, last: Option<(u64, f32)>) -> Option<Pulse> {
+    let (frame, pulsed, ..) = p.judged.as_ref()?;
+    if pulsed.is_empty() {
+        return None;
+    }
+    Some(Pulse {
+        frame: *frame,
+        cells: pulsed.len(),
+        d_in: last.filter(|&(f, _)| f == *frame).map(|(_, d)| d),
+        d_out: p.d_luma.filter(|_| p.frame == frame + 1),
+    })
 }
 
 /// Writes lines after the frame lines (nothing before the first frame's).
@@ -595,5 +661,39 @@ mod tests {
         line.list("changed", &["a\\b \"c\"\n".to_owned()]);
         line.0.push('}');
         assert_eq!(line.0, r#"{"watch":"ab","changed":["a\\b \"c\"\u000a"]}"#);
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn picture_closing(frame: u64, d_luma: f32, pulsed: Vec<usize>) -> Picture {
+        Picture {
+            frame,
+            luma: 40.0,
+            grid: vec![40; 48],
+            d_luma: Some(d_luma),
+            d_cell: Some(9),
+            changed: Some(3),
+            judged: Some((frame - 1, pulsed, 0, None, 0)),
+        }
+    }
+
+    /// `VICTORY_OPS_ASYNC_CAPTURE`: only a picture that judged pulsed cells
+    /// names a pulse, and its direction comes from the means either side.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn a_luma_pulse_is_named_with_its_direction() {
+        assert_eq!(pulse_of(&picture_closing(11, 6.0, vec![]), Some((10, -6.0))), None);
+        let p = picture_closing(11, 6.0, vec![4, 5]);
+        assert_eq!(p.judged.as_ref().map(|j| j.0), Some(10));
+        let dark = pulse_of(&p, Some((10, -6.5))).expect("pulse");
+        assert_eq!(dark, Pulse { frame: 10, cells: 2, d_in: Some(-6.5), d_out: Some(6.0) });
+        assert_eq!(dark.kind(), "dark");
+        let bright = pulse_of(&picture_closing(11, -4.0, vec![1]), Some((10, 5.0))).expect("pulse");
+        assert_eq!(bright.kind(), "bright");
+        // The picture before was not the pulsed frame's: no direction in.
+        let unknown = pulse_of(&p, Some((8, -6.5))).expect("pulse");
+        assert_eq!((unknown.d_in, unknown.kind()), (None, "mixed"));
+        let mut gap = picture_closing(11, 6.0, vec![4]);
+        gap.judged = None;
+        assert_eq!(pulse_of(&gap, None), None);
     }
 }
